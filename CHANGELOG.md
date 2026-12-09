@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Same step schema, generated labels, `cloud_action` and credentials mechanism as `facets_actions`; one credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them. No `params`: the control plane passes none.
   - Either Task missing on refresh removes the pair from state with a warning, and the next apply recreates it, adopting the surviving half.
   - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped ID or halves of different pairs by checking each Task's labels.
+  - **`facets_actions` and `facets_tekton_action_kubernetes` now reject `facets.cloud/release-type` in `labels`** at plan time, compared after sanitization, and the label builder drops it from custom labels as well. A configuration setting it no longer plans; the label meant nothing before the control plane began selecting on it. `facets_tekton_action_aws` has no `labels`.
 
 - **`facets_actions`** — one action resource for every cloud, replacing the need for a separate resource type per provider.
 
@@ -52,9 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is also a **no-op on anything Kubernetes already accepts**, so every action that works today keeps the identical label. Without that guard the transformation rewrote legal values — `restart--db` collapsed to `restart-db` — which would have forced an in-place Task update and broken lookups matching on `display_name`. Asserted by a regression test.
 
 ### Compatibility
-`facets_actions` and `facets_tekton_action_kubernetes` now reject `facets.cloud/release-type` in `labels` at plan time, and the label builder drops it from custom labels. A configuration setting it fails to plan; it was never meaningful before the control plane began selecting on it.
-
-Otherwise additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix above, which turns a previously failing configuration into a working one. No schema changes to existing resources.
+Additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix above, which turns a previously failing configuration into a working one. No schema changes to existing resources.
 
 ## [1.2.1] - 2026-05-14
 
