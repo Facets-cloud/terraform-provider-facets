@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
 
-  **Pairing is enforced, not documented.** Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. Writes are ordered so no failure leaves a scale-down Task on its own: create and update touch the scale-up first (a failed scale-down create rolls the scale-up back), and delete removes the scale-down first, the scale-up only once it is gone.
+  **Pairing is enforced, not documented.** Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. Writes are ordered so no failure leaves a scale-down Task on its own: create and update touch the scale-up first (a failed scale-down create rolls the scale-up back), and delete removes the scale-down first, the scale-up only once it is gone, and the shared Secret last.
 
   Other details:
   - Task names hash `facets_resource_name`, the environment and the stable `name` (plus `-scale-down` / `-scale-up`), not the display names, so renaming the text shown in Facets updates the Tasks in place. Changing `name`, `facets_resource_name` or `facets_environment` replaces both.
   - Same step schema, generated labels, `cloud_action` and credentials mechanism as `facets_actions`; one credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them. No `params`: the control plane passes none.
-  - Either Task missing on refresh removes the pair from state, and the next apply recreates it, adopting the surviving half.
-  - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped pair by checking each Task's release-type label.
+  - Either Task missing on refresh removes the pair from state with a warning, and the next apply recreates it, adopting the surviving half.
+  - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped ID or halves of different pairs by checking each Task's labels.
 
 - **`facets_actions`** — one action resource for every cloud, replacing the need for a separate resource type per provider.
 

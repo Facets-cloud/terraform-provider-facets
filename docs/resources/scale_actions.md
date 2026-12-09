@@ -13,7 +13,7 @@ The resource creates two Tekton **Tasks** in the `tekton-pipelines` namespace (o
 
 `facets.cloud/release-type` is **reserved**: only this resource sets it. `facets_actions` and `facets_tekton_action_kubernetes` reject it in `labels` at plan time (`facets_tekton_action_aws` has no `labels`), because the control plane runs every Task carrying it.
 
-Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. The provider also orders its writes so that no failure leaves a scale-down Task without its scale-up: it creates and updates the scale-up first, and deletes the scale-down first.
+Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. The provider also orders its writes so that no failure leaves a scale-down Task without its scale-up: it creates and updates the scale-up first, and deletes the scale-down first, then the scale-up, then the credentials Secret, stopping at the first failure so a retry picks up where it left off.
 
 Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them.
 
@@ -105,7 +105,7 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 
 ## Drift
 
-If either Task is missing from the cluster, the pair is removed from state and the next apply creates it again, adopting the half that survived. Any error other than NotFound keeps state and is reported.
+If either Task is missing from the cluster, the pair is removed from state with a warning naming the missing Task, and the next apply creates it again, adopting the half that survived. Until that apply, the surviving Task can still be run by a scale release. Any error other than NotFound keeps state and is reported.
 
 ## Import
 
@@ -114,4 +114,4 @@ terraform import facets_scale_actions.example tekton-pipelines/<scale-down-task>
 terraform import facets_scale_actions.example <scale-down-task>/<scale-up-task>
 ```
 
-Import checks each Task's `facets.cloud/release-type` label, so a swapped ID is rejected. As with `facets_actions` the import is partial: `name`, `facets_environment`, `facets_resource`, `scale_down` and `scale_up` must come from configuration, because the Tasks hold only hashed or sanitized copies of them.
+Import checks each Task's `facets.cloud/release-type` label and that both Tasks carry the same `resource_name` and `environment_unique_name`, so a swapped ID or two halves of different pairs are rejected. As with `facets_actions` the import is partial: `name`, `facets_resource_name`, `facets_environment`, `facets_resource`, `scale_down` and `scale_up` must come from configuration, because the Tasks hold only hashed or sanitized copies of them. The credentials Secret is tracked from the next apply.

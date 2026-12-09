@@ -358,19 +358,31 @@ func (r *FacetsScaleActionsResource) Read(ctx context.Context, req resource.Read
 	}
 
 	ns := namespaceOrDefault(state.Namespace)
+	var missing []string
 	for _, name := range []string{state.ScaleDownTaskName.ValueString(), state.ScaleUpTaskName.ValueString()} {
-		if _, err := client.Resource(actionTaskGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
-			// Either half missing means the pair is broken. Dropping state makes
-			// the next apply create the pair again, adopting the surviving half.
-			// Anything but NotFound is transient and must retain state.
-			if apierrors.IsNotFound(err) {
-				resp.State.RemoveResource(ctx)
-				return
-			}
+		_, err := client.Resource(actionTaskGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			continue
+		}
+		// Anything but NotFound is transient and must retain state.
+		if !apierrors.IsNotFound(err) {
 			resp.Diagnostics.AddError("Error reading Task",
 				fmt.Sprintf("Could not read Task %s/%s: %s", ns, name, err))
 			return
 		}
+		missing = append(missing, name)
+	}
+	if len(missing) > 0 {
+		// Either half missing means the pair is broken. Dropping state makes the
+		// next apply create the pair again, adopting the surviving half.
+		if len(missing) == 1 {
+			resp.Diagnostics.AddWarning("Scale action pair incomplete",
+				fmt.Sprintf("Task %s/%s is missing, so the pair is removed from state and the next apply "+
+					"recreates it. Until then the remaining Task can still be run by a scale release.",
+					ns, missing[0]))
+		}
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
 	// Rotation converges through Read, as for facets_actions.
@@ -433,18 +445,19 @@ func (r *FacetsScaleActionsResource) Delete(ctx context.Context, req resource.De
 	ns := namespaceOrDefault(state.Namespace)
 
 	// Scale-down first, and scale-up only once it is gone, so a failure never
-	// leaves a scale-down without its scale-up. Deletes are idempotent on
-	// NotFound, so a retry finishes the job.
+	// leaves a scale-down without its scale-up. The Secret goes last, so Tasks a
+	// scale release can still run never lose it. State is kept on error and
+	// deletes are idempotent on NotFound, so a retry finishes the job.
 	if err := ops.DeleteResource(ctx, ns, state.ScaleDownTaskName.ValueString(),
 		actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
 		resp.Diagnostics.AddError("Error deleting scale-down Task", err.Error())
-	} else if err := ops.DeleteResource(ctx, ns, state.ScaleUpTaskName.ValueString(),
+		return
+	}
+	if err := ops.DeleteResource(ctx, ns, state.ScaleUpTaskName.ValueString(),
 		actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
 		resp.Diagnostics.AddError("Error deleting scale-up Task", err.Error())
+		return
 	}
-
-	// Attempted regardless: a credential left in the cluster is what this
-	// delete exists to prevent.
 	if err := ops.DeleteCredentialsSecret(ctx, ns, state.CredentialsSecret.ValueString()); err != nil {
 		resp.Diagnostics.AddError("Error deleting credentials Secret", err.Error())
 	}
@@ -453,9 +466,10 @@ func (r *FacetsScaleActionsResource) Delete(ctx context.Context, req resource.De
 // ImportState accepts "<namespace>/<scale-down-task>/<scale-up-task>" (the id)
 // or "<scale-down-task>/<scale-up-task>" in the default namespace.
 //
-// As with facets_actions the import is partial: `name` and facets_environment
-// are hashed into the Task names and the labels hold only sanitized copies, so
-// they must come from configuration.
+// As with facets_actions the import is partial: `name`, facets_resource_name
+// and facets_environment are hashed into the Task names and the labels hold
+// only sanitized copies, so they must come from configuration. Taking one from
+// a label would force a replace whenever sanitization had changed it.
 func (r *FacetsScaleActionsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	parts := strings.Split(req.ID, "/")
 	if len(parts) == 2 {
@@ -474,7 +488,7 @@ func (r *FacetsScaleActionsResource) ImportState(ctx context.Context, req resour
 		return
 	}
 
-	var downLabels map[string]string
+	var first map[string]string
 	for _, want := range []struct{ name, releaseType string }{
 		{downName, releaseTypeScaleDown},
 		{upName, releaseTypeScaleUp},
@@ -494,8 +508,19 @@ func (r *FacetsScaleActionsResource) ImportState(ctx context.Context, req resour
 					tekton.ReleaseTypeLabel, labels[tekton.ReleaseTypeLabel], want.releaseType))
 			return
 		}
-		if want.releaseType == releaseTypeScaleDown {
-			downLabels = labels
+		if first == nil {
+			first = labels
+			continue
+		}
+		// Two halves of different pairs would import cleanly and then never
+		// match the names the configuration derives.
+		for _, k := range []string{"resource_name", "environment_unique_name"} {
+			if labels[k] != first[k] {
+				resp.Diagnostics.AddError("Error importing resource",
+					fmt.Sprintf("Tasks %s and %s belong to different pairs: %s is %q and %q",
+						downName, upName, k, first[k], labels[k]))
+				return
+			}
 		}
 	}
 
@@ -506,16 +531,16 @@ func (r *FacetsScaleActionsResource) ImportState(ctx context.Context, req resour
 		"namespace":            namespace,
 		"scale_down_task_name": downName,
 		"scale_up_task_name":   upName,
-		"facets_resource_name": downLabels["resource_name"],
-		"cloud_action":         downLabels["cloud_action"] == "true",
+		"cloud_action":         first["cloud_action"] == "true",
 	} {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(attr), v)...)
 	}
 
 	resp.Diagnostics.AddWarning("Partial import",
-		"Imported namespace, the Task names, facets_resource_name and cloud_action. You must supply "+
-			"name, facets_environment, facets_resource, scale_down and scale_up in configuration: the "+
-			"Tasks do not retain them losslessly.")
+		"Imported namespace, the Task names and cloud_action. You must supply name, "+
+			"facets_resource_name, facets_environment, facets_resource, scale_down and scale_up in "+
+			"configuration: the Tasks do not retain them losslessly. The credentials Secret is not "+
+			"tracked until the next apply.")
 }
 
 // buildTasks assembles both Tasks and fills in the computed fields on the model.

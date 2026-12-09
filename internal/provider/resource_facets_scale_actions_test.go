@@ -342,6 +342,9 @@ func TestScaleRead_EitherTaskMissing_RemovesState(t *testing.T) {
 			if !resp.State.Raw.IsNull() {
 				t.Error("pair with a missing half kept in state; the next apply would not recreate it")
 			}
+			if resp.Diagnostics.WarningsCount() == 0 {
+				t.Error("no warning that the surviving half can still be run")
+			}
 		})
 	}
 }
@@ -392,7 +395,7 @@ func TestScaleDelete_RemovesBothTasksAndSecret(t *testing.T) {
 }
 
 func TestScaleDelete_ScaleDownFails_ScaleUpKept(t *testing.T) {
-	r, c := scaleResourceWithFake(nil)
+	r, c := scaleResourceWithFake(map[string]string{"AWS_ACCESS_KEY_ID": "x"})
 	_, typ := resourceSchema(t, r)
 	state, m, diags := createScale(t, r, scaleConfig(typ, nil))
 	if diags.HasError() {
@@ -406,6 +409,9 @@ func TestScaleDelete_ScaleDownFails_ScaleUpKept(t *testing.T) {
 	}
 	if _, err := getTask(t, c, m.ScaleUpTaskName.ValueString()); err != nil {
 		t.Errorf("scale-up deleted while its scale-down survives: err=%v", err)
+	}
+	if _, err := c.Resource(testfake.SecretGVR).Namespace(scaleTestNamespace).Get(context.Background(), m.CredentialsSecret.ValueString(), metav1.GetOptions{}); err != nil {
+		t.Errorf("Secret deleted while Tasks referencing it survive: err=%v", err)
 	}
 }
 
@@ -438,10 +444,16 @@ func TestScaleUpdate_RewritesBothTasks(t *testing.T) {
 
 // --- Import ------------------------------------------------------------------
 
-func TestScaleImport_RejectsSwappedTasks(t *testing.T) {
-	down := testfake.Task(scaleTestNamespace, "down", map[string]string{tekton.ReleaseTypeLabel: "scale-down"})
-	up := testfake.Task(scaleTestNamespace, "up", map[string]string{tekton.ReleaseTypeLabel: "scale-up"})
-	r, _ := scaleResourceWithFake(nil, down, up)
+func TestScaleImport_RejectsMismatchedTasks(t *testing.T) {
+	pair := func(name, releaseType, resourceName string) *unstructured.Unstructured {
+		return testfake.Task(scaleTestNamespace, name, map[string]string{
+			tekton.ReleaseTypeLabel:   releaseType,
+			"resource_name":           resourceName,
+			"environment_unique_name": "prod",
+		})
+	}
+	r, _ := scaleResourceWithFake(nil,
+		pair("down", "scale-down", "api"), pair("up", "scale-up", "api"), pair("other-up", "scale-up", "worker"))
 	_, typ := resourceSchema(t, r)
 	plan, _ := resourceSchema(t, r)
 
@@ -452,6 +464,9 @@ func TestScaleImport_RejectsSwappedTasks(t *testing.T) {
 	}
 	if resp := importID("up/down"); !resp.Diagnostics.HasError() {
 		t.Error("swapped import ID accepted")
+	}
+	if resp := importID("down/other-up"); !resp.Diagnostics.HasError() {
+		t.Error("halves of different pairs accepted")
 	}
 	resp := importID(scaleTestNamespace + "/down/up")
 	if resp.Diagnostics.HasError() {
