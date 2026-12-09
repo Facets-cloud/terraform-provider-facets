@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/facets-cloud/terraform-provider-facets/internal/credentials"
@@ -312,32 +313,48 @@ func (r *FacetsScaleActionsResource) Create(ctx context.Context, req resource.Cr
 		return
 	}
 
-	down, up, diags := r.buildTasks(ctx, &plan)
+	down, up, creds, diags := r.buildTasks(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	resp.Diagnostics.Append(r.reconcileCredentials(ctx, ops, &plan, false)...)
+	ns := namespaceOrDefault(plan.Namespace)
+	secret := plan.CredentialsSecret.ValueString()
+	resp.Diagnostics.Append(writeCredentialsSecret(ctx, ops, ns, secret, creds, false)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// State is not saved on error, so nothing would ever delete what this
+	// attempt wrote. The Secret goes only once no Task is left that uses it.
+	rollbackSecret := func() {
+		if len(creds) == 0 {
+			return
+		}
+		if err := ops.DeleteCredentialsSecret(ctx, ns, secret); err != nil {
+			resp.Diagnostics.AddWarning("Credentials Secret not rolled back",
+				fmt.Sprintf("Secret %s/%s may be left behind: %s. The next apply adopts it.", ns, secret, err))
+		}
 	}
 
 	// Scale-up first: a scale-down Task on its own would let the control plane
 	// take the workload down with nothing to bring it back.
 	if err := ops.CreateResource(ctx, up, actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
 		resp.Diagnostics.AddError("Error creating scale-up Task", err.Error())
+		rollbackSecret()
 		return
 	}
 	if err := ops.CreateResource(ctx, down, actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
 		resp.Diagnostics.AddError("Error creating scale-down Task", err.Error())
-		// State is not saved on error, so nothing would ever delete the scale-up.
 		if delErr := ops.DeleteResource(ctx, up.GetNamespace(), up.GetName(),
 			actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); delErr != nil {
 			resp.Diagnostics.AddWarning("Scale-up Task not rolled back",
 				fmt.Sprintf("Task %s/%s may be left behind: %s. The next apply adopts it.",
 					up.GetNamespace(), up.GetName(), delErr))
+			return
 		}
+		rollbackSecret()
 		return
 	}
 
@@ -358,28 +375,46 @@ func (r *FacetsScaleActionsResource) Read(ctx context.Context, req resource.Read
 	}
 
 	ns := namespaceOrDefault(state.Namespace)
-	var missing []string
-	for _, name := range []string{state.ScaleDownTaskName.ValueString(), state.ScaleUpTaskName.ValueString()} {
-		_, err := client.Resource(actionTaskGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-		if err == nil {
+	clusterID := os.Getenv("CLUSTER_ID")
+	var missing, drifted []string
+	for _, half := range []struct{ name, releaseType string }{
+		{state.ScaleDownTaskName.ValueString(), releaseTypeScaleDown},
+		{state.ScaleUpTaskName.ValueString(), releaseTypeScaleUp},
+	} {
+		task, err := client.Resource(actionTaskGVR).Namespace(ns).Get(ctx, half.name, metav1.GetOptions{})
+		if err != nil {
+			// Anything but NotFound is transient and must retain state.
+			if !apierrors.IsNotFound(err) {
+				resp.Diagnostics.AddError("Error reading Task",
+					fmt.Sprintf("Could not read Task %s/%s: %s", ns, half.name, err))
+				return
+			}
+			missing = append(missing, half.name)
 			continue
 		}
-		// Anything but NotFound is transient and must retain state.
-		if !apierrors.IsNotFound(err) {
-			resp.Diagnostics.AddError("Error reading Task",
-				fmt.Sprintf("Could not read Task %s/%s: %s", ns, name, err))
-			return
+		// The control plane selects on these labels, so a Task without them is
+		// as good as missing to a scale release.
+		labels := task.GetLabels()
+		if got := labels[tekton.ReleaseTypeLabel]; got != half.releaseType {
+			drifted = append(drifted, fmt.Sprintf("%s/%s has %s=%q, want %q",
+				ns, half.name, tekton.ReleaseTypeLabel, got, half.releaseType))
+		} else if want := tekton.SanitizeLabelValue(clusterID); clusterID != "" && labels["cluster_id"] != want {
+			drifted = append(drifted, fmt.Sprintf("%s/%s has cluster_id=%q, want %q",
+				ns, half.name, labels["cluster_id"], want))
 		}
-		missing = append(missing, name)
 	}
-	if len(missing) > 0 {
-		// Either half missing means the pair is broken. Dropping state makes the
-		// next apply create the pair again, adopting the surviving half.
-		if len(missing) == 1 {
-			resp.Diagnostics.AddWarning("Scale action pair incomplete",
-				fmt.Sprintf("Task %s/%s is missing, so the pair is removed from state and the next apply "+
-					"recreates it. Until then the remaining Task can still be run by a scale release.",
-					ns, missing[0]))
+	if len(missing) > 0 || len(drifted) > 0 {
+		// Either half missing or mislabelled means the pair is broken. Dropping
+		// state makes the next apply create the pair again, adopting what is left.
+		// Both missing is an ordinary out-of-band delete and needs no warning.
+		if len(missing) < 2 {
+			problems := drifted
+			for _, name := range missing {
+				problems = append(problems, fmt.Sprintf("%s/%s is missing", ns, name))
+			}
+			resp.Diagnostics.AddWarning("Scale action pair out of sync",
+				strings.Join(problems, "\n")+"\n\nThe pair is removed from state and the next apply "+
+					"rewrites it. Until then a scale release may run only part of it, or none.")
 		}
 		resp.State.RemoveResource(ctx)
 		return
@@ -404,13 +439,14 @@ func (r *FacetsScaleActionsResource) Update(ctx context.Context, req resource.Up
 		return
 	}
 
-	down, up, diags := r.buildTasks(ctx, &plan)
+	down, up, creds, diags := r.buildTasks(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	resp.Diagnostics.Append(r.reconcileCredentials(ctx, ops, &plan, false)...)
+	ns := namespaceOrDefault(plan.Namespace)
+	resp.Diagnostics.Append(writeCredentialsSecret(ctx, ops, ns, plan.CredentialsSecret.ValueString(), creds, false)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -424,6 +460,15 @@ func (r *FacetsScaleActionsResource) Update(ctx context.Context, req resource.Up
 	if err := ops.UpdateResource(ctx, down, actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
 		resp.Diagnostics.AddError("Error updating scale-down Task", err.Error())
 		return
+	}
+
+	// With no credentials the Tasks no longer reference the Secret; delete it
+	// (after the Tasks, which used it until now) so old credentials don't linger.
+	if len(creds) == 0 {
+		if err := ops.DeleteCredentialsSecret(ctx, ns, plan.CredentialsSecret.ValueString()); err != nil {
+			resp.Diagnostics.AddError("Error deleting stale credentials Secret", err.Error())
+			return
+		}
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
@@ -543,16 +588,37 @@ func (r *FacetsScaleActionsResource) ImportState(ctx context.Context, req resour
 			"tracked until the next apply.")
 }
 
-// buildTasks assembles both Tasks and fills in the computed fields on the model.
+// scaleTaskName names one half of the pair. It is hashed from the stable
+// `name`, not the display names, so renaming the text shown in Facets updates
+// the Task in place instead of replacing it. The prefix keeps it apart from
+// facets_actions' bare-hash names: an action displayed as "<name>-scale-down"
+// on the same resource hashes the same input, and CreateResource would adopt
+// (overwrite) the other's Task.
+func scaleTaskName(resourceName, envName, name, releaseType string) string {
+	return releaseType + "-" + tekton.GenerateNames(resourceName, envName, name+"-"+releaseType).TaskName
+}
+
+// buildTasks assembles both Tasks, fills in the computed fields on the model and
+// returns the resolved credentials.
 func (r *FacetsScaleActionsResource) buildTasks(
 	ctx context.Context, plan *FacetsScaleActionsResourceModel,
-) (down, up *unstructured.Unstructured, diags diag.Diagnostics) {
+) (down, up *unstructured.Unstructured, creds map[string]string, diags diag.Diagnostics) {
+	// The control plane selects scale Tasks by cluster_id; one labelled with the
+	// "na" fallback is never run, so a scale release would silently do nothing.
+	if os.Getenv("CLUSTER_ID") == "" {
+		diags.AddError("CLUSTER_ID not set",
+			"facets_scale_actions labels its Tasks with the CLUSTER_ID environment variable, which the "+
+				"control plane uses to select them during a scale release. Set CLUSTER_ID to the "+
+				"environment's cluster ID.")
+		return nil, nil, nil, diags
+	}
+
 	var env tekton.FacetsEnvironmentModel
 	diags.Append(plan.FacetsEnvironment.As(ctx, &env, basetypes.ObjectAsOptions{})...)
 	var res tekton.FacetsResourceModel
 	diags.Append(plan.FacetsResource.As(ctx, &res, basetypes.ObjectAsOptions{})...)
 	if diags.HasError() {
-		return nil, nil, diags
+		return nil, nil, nil, diags
 	}
 
 	namespace := namespaceOrDefault(plan.Namespace)
@@ -560,10 +626,8 @@ func (r *FacetsScaleActionsResource) buildTasks(
 	envName := env.UniqueName.ValueString()
 	name := plan.Name.ValueString()
 
-	// Hashed from the stable `name`, not the display names, so renaming the text
-	// shown in Facets updates the Tasks in place instead of replacing them.
-	downName := tekton.GenerateNames(resourceName, envName, name+"-"+releaseTypeScaleDown).TaskName
-	upName := tekton.GenerateNames(resourceName, envName, name+"-"+releaseTypeScaleUp).TaskName
+	downName := scaleTaskName(resourceName, envName, name, releaseTypeScaleDown)
+	upName := scaleTaskName(resourceName, envName, name, releaseTypeScaleUp)
 
 	plan.Namespace = types.StringValue(namespace)
 	plan.ScaleDownTaskName = types.StringValue(downName)
@@ -575,7 +639,7 @@ func (r *FacetsScaleActionsResource) buildTasks(
 	if !plan.Labels.IsNull() {
 		diags.Append(plan.Labels.ElementsAs(ctx, &customLabels, false)...)
 		if diags.HasError() {
-			return nil, nil, diags
+			return nil, nil, nil, diags
 		}
 	}
 
@@ -583,7 +647,7 @@ func (r *FacetsScaleActionsResource) buildTasks(
 	creds, err := resolveCredentials(ctx, plan.Credentials, r.credsFromEnv)
 	if err != nil {
 		diags.AddError("Invalid action credentials", err.Error())
-		return nil, nil, diags
+		return nil, nil, nil, diags
 	}
 	secretForSteps := ""
 	if len(creds) > 0 {
@@ -635,11 +699,11 @@ func (r *FacetsScaleActionsResource) buildTasks(
 
 	down = build(plan.ScaleDown, "scale_down", downName, releaseTypeScaleDown)
 	if diags.HasError() {
-		return nil, nil, diags
+		return nil, nil, nil, diags
 	}
 	up = build(plan.ScaleUp, "scale_up", upName, releaseTypeScaleUp)
 	if diags.HasError() {
-		return nil, nil, diags
+		return nil, nil, nil, diags
 	}
-	return down, up, diags
+	return down, up, creds, diags
 }

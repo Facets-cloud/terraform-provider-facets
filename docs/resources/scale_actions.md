@@ -8,14 +8,16 @@ The resource creates two Tekton **Tasks** in the `tekton-pipelines` namespace (o
 
 | Label | Value |
 |---|---|
-| `cluster_id` | the environment's cluster, as on every action |
+| `cluster_id` | the environment's cluster, from the `CLUSTER_ID` environment variable, as on every action |
 | `facets.cloud/release-type` | `scale-down` or `scale-up` |
+
+**`CLUSTER_ID` must be set** wherever the provider creates or updates the Tasks. Other actions fall back to `cluster_id=na` without it, but a scale Task labelled `na` is never selected, so a scale release would silently do nothing; this resource fails the apply instead. Plan and validate do not need it.
 
 `facets.cloud/release-type` is **reserved**: only this resource sets it. `facets_actions` and `facets_tekton_action_kubernetes` reject it in `labels` at plan time (`facets_tekton_action_aws` has no `labels`), because the control plane runs every Task carrying it.
 
 Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. The provider also orders its writes so that no failure leaves a scale-down Task without its scale-up: it creates and updates the scale-up first, and deletes the scale-down first, then the scale-up, then the credentials Secret, stopping at the first failure so a retry picks up where it left off.
 
-Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them.
+Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them. It is also deleted when an update resolves no credentials, so old ones do not linger, and when a failed create leaves no Task behind that uses it.
 
 ## Writing the steps
 
@@ -99,13 +101,15 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 ## Attribute reference
 
 - `id` — `<namespace>/<scale_down_task_name>/<scale_up_task_name>`.
-- `scale_down_task_name` — a hash of `facets_resource_name`, the environment and `<name>-scale-down`.
-- `scale_up_task_name` — a hash of `facets_resource_name`, the environment and `<name>-scale-up`.
+- `scale_down_task_name` — `scale-down-` followed by a hash of `facets_resource_name`, the environment and `<name>-scale-down`.
+- `scale_up_task_name` — `scale-up-` followed by a hash of `facets_resource_name`, the environment and `<name>-scale-up`.
+
+The prefix keeps them apart from `facets_actions` Task names, which are the bare hash: an action whose display name is `<name>-scale-down` on the same resource and environment would otherwise get the same Task.
 - `credentials_secret` — name of the Secret shared by both Tasks. The name only; never the values.
 
 ## Drift
 
-If either Task is missing from the cluster, the pair is removed from state with a warning naming the missing Task, and the next apply creates it again, adopting the half that survived. Until that apply, the surviving Task can still be run by a scale release. Any error other than NotFound keeps state and is reported.
+If either Task is missing from the cluster, or no longer carries the expected `facets.cloud/release-type` label (or, when `CLUSTER_ID` is set, the expected `cluster_id`), the pair is removed from state with a warning naming the Task, and the next apply writes it again, adopting what is left. Until that apply, a scale release may run only part of the pair, or none of it. Any error other than NotFound keeps state and is reported.
 
 ## Import
 

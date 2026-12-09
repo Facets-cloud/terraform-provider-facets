@@ -23,7 +23,10 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
-const scaleTestNamespace = "tekton-pipelines"
+const (
+	scaleTestNamespace = "tekton-pipelines"
+	scaleTestClusterID = "cluster-1155"
+)
 
 // --- Value builders --------------------------------------------------------
 
@@ -106,8 +109,16 @@ func scaleResourceWithFake(creds map[string]string, seed ...runtime.Object) (*Fa
 	}, c
 }
 
-// createScale runs Create against the given config and returns the new state.
+// createScale runs Create against the given config, with CLUSTER_ID set as the
+// runner sets it, and returns the new state.
 func createScale(t *testing.T, r *FacetsScaleActionsResource, cfg tftypes.Value) (tfsdk.State, FacetsScaleActionsResourceModel, diag.Diagnostics) {
+	t.Helper()
+	t.Setenv("CLUSTER_ID", scaleTestClusterID)
+	return createScaleWithEnv(t, r, cfg)
+}
+
+// createScaleWithEnv runs Create with the environment as the caller left it.
+func createScaleWithEnv(t *testing.T, r *FacetsScaleActionsResource, cfg tftypes.Value) (tfsdk.State, FacetsScaleActionsResourceModel, diag.Diagnostics) {
 	t.Helper()
 	plan, typ := resourceSchema(t, r)
 	plan.Raw = cfg
@@ -135,8 +146,8 @@ func TestScaleCreate_TwoTasksWithReleaseTypeLabels(t *testing.T) {
 		t.Fatalf("create: %v", diags)
 	}
 
-	wantDown := tekton.GenerateNames("api", "prod", "deployment-scale-down").TaskName
-	wantUp := tekton.GenerateNames("api", "prod", "deployment-scale-up").TaskName
+	wantDown := "scale-down-" + tekton.GenerateNames("api", "prod", "deployment-scale-down").TaskName
+	wantUp := "scale-up-" + tekton.GenerateNames("api", "prod", "deployment-scale-up").TaskName
 	if m.ScaleDownTaskName.ValueString() != wantDown || m.ScaleUpTaskName.ValueString() != wantUp {
 		t.Fatalf("task names = %s / %s, want %s / %s",
 			m.ScaleDownTaskName.ValueString(), m.ScaleUpTaskName.ValueString(), wantDown, wantUp)
@@ -161,14 +172,13 @@ func TestScaleCreate_TwoTasksWithReleaseTypeLabels(t *testing.T) {
 			"resource_kind":           "service",
 			"environment_unique_name": "prod",
 			"cloud_action":            "false",
+			// The control plane selects on it.
+			"cluster_id": scaleTestClusterID,
 		}
 		for k, v := range want {
 			if labels[k] != v {
 				t.Errorf("%s: label %s = %q, want %q", tc.releaseType, k, labels[k], v)
 			}
-		}
-		if _, ok := labels["cluster_id"]; !ok {
-			t.Errorf("%s: missing cluster_id label, which the control plane selects on", tc.releaseType)
 		}
 		params, _, _ := unstructured.NestedSlice(task.Object, "spec", "params")
 		if len(params) != 0 {
@@ -195,6 +205,69 @@ func TestScaleNames_StableAcrossDisplayNameChange(t *testing.T) {
 	}
 	if a.ScaleDownTaskName != b.ScaleDownTaskName {
 		t.Errorf("display name changed the Task name: %s -> %s", a.ScaleDownTaskName, b.ScaleDownTaskName)
+	}
+}
+
+// facets_actions names its Task with the bare hash of the same inputs, so an
+// action displayed as "<name>-scale-down" on the same resource and environment
+// would otherwise get the same Task, and CreateResource would adopt the other's.
+func TestScaleNames_NoCollisionWithFacetsActions(t *testing.T) {
+	r, _ := scaleResourceWithFake(nil)
+	_, typ := resourceSchema(t, r)
+	_, m, diags := createScale(t, r, scaleConfig(typ, nil))
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+
+	actions := &FacetsActionsResource{}
+	aPlan, aTyp := resourceSchema(t, actions)
+	stepsT := aTyp.AttributeTypes["steps"].(tftypes.List)
+	for _, suffix := range []string{"-scale-down", "-scale-up"} {
+		aPlan.Raw = objectValue(aTyp, map[string]tftypes.Value{
+			"name":                 str("deployment" + suffix),
+			"facets_resource_name": str("api"),
+			"facets_environment": objectValue(aTyp.AttributeTypes["facets_environment"].(tftypes.Object),
+				map[string]tftypes.Value{"unique_name": str("prod")}),
+			"facets_resource": objectValue(aTyp.AttributeTypes["facets_resource"].(tftypes.Object),
+				map[string]tftypes.Value{"kind": str("service")}),
+			"steps": tftypes.NewValue(stepsT, []tftypes.Value{objectValue(stepsT.ElementType.(tftypes.Object),
+				map[string]tftypes.Value{"name": str("run"), "image": str("busybox"), "script": str("true")})}),
+		})
+		var am FacetsActionsResourceModel
+		if diags := aPlan.Get(context.Background(), &am); diags.HasError() {
+			t.Fatal(diags)
+		}
+		if _, diags := actions.buildTask(context.Background(), &am); diags.HasError() {
+			t.Fatal(diags)
+		}
+		action := am.TaskName.ValueString()
+		if action == m.ScaleDownTaskName.ValueString() || action == m.ScaleUpTaskName.ValueString() {
+			t.Errorf("facets_actions %q shares Task %s with the scale pair", "deployment"+suffix, action)
+		}
+	}
+	for _, n := range []string{m.ScaleDownTaskName.ValueString(), m.ScaleUpTaskName.ValueString()} {
+		if len(n) > 63 {
+			t.Errorf("Task name %q is %d chars, over the 63 Kubernetes allows", n, len(n))
+		}
+	}
+}
+
+// A Task labelled with the "na" fallback is never selected by the control
+// plane, so the scale release would silently do nothing.
+func TestScaleCreate_RequiresClusterID(t *testing.T) {
+	t.Setenv("CLUSTER_ID", "")
+	r, c := scaleResourceWithFake(nil)
+	_, typ := resourceSchema(t, r)
+	_, _, diags := createScaleWithEnv(t, r, scaleConfig(typ, nil))
+	if !diags.HasError() {
+		t.Fatal("create without CLUSTER_ID succeeded")
+	}
+	tasks, err := c.Resource(testfake.TaskGVR).Namespace(scaleTestNamespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks.Items) != 0 {
+		t.Errorf("%d Tasks written without CLUSTER_ID", len(tasks.Items))
 	}
 }
 
@@ -268,8 +341,8 @@ func TestScaleCreate_GeneratedLabelsWinAndReservedKeyDropped(t *testing.T) {
 func TestScaleCreate_ScaleDownFails_NoHalfPairLeft(t *testing.T) {
 	r, c := scaleResourceWithFake(nil)
 	_, typ := resourceSchema(t, r)
-	down := tekton.GenerateNames("api", "prod", "deployment-scale-down").TaskName
-	up := tekton.GenerateNames("api", "prod", "deployment-scale-up").TaskName
+	down := scaleTaskName("api", "prod", "deployment", releaseTypeScaleDown)
+	up := scaleTaskName("api", "prod", "deployment", releaseTypeScaleUp)
 	testfake.WithErrorOnGVRAndName(c, "create", testfake.TaskGVR, down, testfake.ErrInternalServer("etcd unavailable"))
 
 	_, _, diags := createScale(t, r, scaleConfig(typ, nil))
@@ -281,11 +354,50 @@ func TestScaleCreate_ScaleDownFails_NoHalfPairLeft(t *testing.T) {
 	}
 }
 
+// State is not saved on a failed Create, so a Secret left behind has no owner.
+func TestScaleCreate_TaskFails_SecretRolledBack(t *testing.T) {
+	for _, failing := range []string{releaseTypeScaleUp, releaseTypeScaleDown} {
+		t.Run(failing, func(t *testing.T) {
+			r, c := scaleResourceWithFake(map[string]string{"AWS_ACCESS_KEY_ID": "x"})
+			_, typ := resourceSchema(t, r)
+			testfake.WithErrorOnGVRAndName(c, "create", testfake.TaskGVR,
+				scaleTaskName("api", "prod", "deployment", failing), testfake.ErrInternalServer("etcd unavailable"))
+
+			if _, _, diags := createScale(t, r, scaleConfig(typ, nil)); !diags.HasError() {
+				t.Fatal("expected the create error to surface")
+			}
+			secret := scaleCredentialsSecretName("api", "prod", "deployment")
+			if _, err := c.Resource(testfake.SecretGVR).Namespace(scaleTestNamespace).Get(context.Background(), secret, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("credentials Secret left behind: err=%v", err)
+			}
+		})
+	}
+}
+
+// If the scale-up cannot be rolled back it still references the Secret, which
+// must then stay for it to remain runnable.
+func TestScaleCreate_RollbackFails_SecretKept(t *testing.T) {
+	r, c := scaleResourceWithFake(map[string]string{"AWS_ACCESS_KEY_ID": "x"})
+	_, typ := resourceSchema(t, r)
+	testfake.WithErrorOnGVRAndName(c, "create", testfake.TaskGVR,
+		scaleTaskName("api", "prod", "deployment", releaseTypeScaleDown), testfake.ErrInternalServer("etcd unavailable"))
+	testfake.WithErrorOnGVRAndName(c, "delete", testfake.TaskGVR,
+		scaleTaskName("api", "prod", "deployment", releaseTypeScaleUp), testfake.ErrInternalServer("etcd unavailable"))
+
+	if _, _, diags := createScale(t, r, scaleConfig(typ, nil)); !diags.HasError() {
+		t.Fatal("expected the create error to surface")
+	}
+	secret := scaleCredentialsSecretName("api", "prod", "deployment")
+	if _, err := c.Resource(testfake.SecretGVR).Namespace(scaleTestNamespace).Get(context.Background(), secret, metav1.GetOptions{}); err != nil {
+		t.Errorf("Secret deleted while the surviving scale-up references it: err=%v", err)
+	}
+}
+
 func TestScaleCreate_ScaleUpFails_ScaleDownNeverCreated(t *testing.T) {
 	r, c := scaleResourceWithFake(nil)
 	_, typ := resourceSchema(t, r)
-	down := tekton.GenerateNames("api", "prod", "deployment-scale-down").TaskName
-	up := tekton.GenerateNames("api", "prod", "deployment-scale-up").TaskName
+	down := scaleTaskName("api", "prod", "deployment", releaseTypeScaleDown)
+	up := scaleTaskName("api", "prod", "deployment", releaseTypeScaleUp)
 	testfake.WithErrorOnGVRAndName(c, "create", testfake.TaskGVR, up, testfake.ErrInternalServer("etcd unavailable"))
 
 	_, _, diags := createScale(t, r, scaleConfig(typ, nil))
@@ -344,6 +456,55 @@ func TestScaleRead_EitherTaskMissing_RemovesState(t *testing.T) {
 			}
 			if resp.Diagnostics.WarningsCount() == 0 {
 				t.Error("no warning that the surviving half can still be run")
+			}
+		})
+	}
+}
+
+// The control plane selects on these labels; a Task without them is never run,
+// so Read must drop the pair for the next apply to rewrite it.
+func TestScaleRead_LabelDrift_RemovesState(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		label string
+		value string // "" removes the label
+	}{
+		{"release-type removed", tekton.ReleaseTypeLabel, ""},
+		{"release-type wrong", tekton.ReleaseTypeLabel, releaseTypeScaleUp},
+		{"cluster_id wrong", "cluster_id", "na"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c := scaleResourceWithFake(nil)
+			_, typ := resourceSchema(t, r)
+			state, m, diags := createScale(t, r, scaleConfig(typ, nil))
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			tasks := c.Resource(testfake.TaskGVR).Namespace(scaleTestNamespace)
+			task, err := tasks.Get(context.Background(), m.ScaleDownTaskName.ValueString(), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			labels := task.GetLabels()
+			if tc.value == "" {
+				delete(labels, tc.label)
+			} else {
+				labels[tc.label] = tc.value
+			}
+			task.SetLabels(labels)
+			if _, err := tasks.Update(context.Background(), task, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			resp := readScale(t, r, state)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected error: %v", resp.Diagnostics)
+			}
+			if !resp.State.Raw.IsNull() {
+				t.Error("mislabelled pair kept in state; the next apply would not rewrite it")
+			}
+			if resp.Diagnostics.WarningsCount() == 0 {
+				t.Error("no warning about the mislabelled Task")
 			}
 		})
 	}
@@ -442,6 +603,39 @@ func TestScaleUpdate_RewritesBothTasks(t *testing.T) {
 	}
 }
 
+// Removing credentials must not leave the old ones live in the cluster.
+func TestScaleUpdate_NoCredentials_DeletesSecret(t *testing.T) {
+	r, c := scaleResourceWithFake(map[string]string{"AWS_ACCESS_KEY_ID": "x"})
+	_, typ := resourceSchema(t, r)
+	state, m, diags := createScale(t, r, scaleConfig(typ, nil))
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	secrets := c.Resource(testfake.SecretGVR).Namespace(scaleTestNamespace)
+	if _, err := secrets.Get(context.Background(), m.CredentialsSecret.ValueString(), metav1.GetOptions{}); err != nil {
+		t.Fatalf("secret not created: %v", err)
+	}
+
+	r.credsFromEnv = func() (map[string]string, error) { return nil, nil }
+	plan, _ := resourceSchema(t, r)
+	plan.Raw = scaleConfig(typ, nil)
+	resp := resource.UpdateResponse{State: state}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", resp.Diagnostics)
+	}
+	if _, err := secrets.Get(context.Background(), m.CredentialsSecret.ValueString(), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("stale credentials Secret left behind: err=%v", err)
+	}
+	for _, name := range []string{m.ScaleDownTaskName.ValueString(), m.ScaleUpTaskName.ValueString()} {
+		task, _ := getTask(t, c, name)
+		steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+		if envFrom, _, _ := unstructured.NestedSlice(steps[0].(map[string]interface{}), "envFrom"); len(envFrom) != 0 {
+			t.Errorf("task %s still references a Secret: %v", name, envFrom)
+		}
+	}
+}
+
 // --- Import ------------------------------------------------------------------
 
 func TestScaleImport_RejectsMismatchedTasks(t *testing.T) {
@@ -510,6 +704,8 @@ func hasDiag(diags []*tfprotov6.Diagnostic, summary string) bool {
 }
 
 func TestScaleConfig_BothBlocksRequired(t *testing.T) {
+	// Validation must not need CLUSTER_ID; only Create and Update do.
+	t.Setenv("CLUSTER_ID", "")
 	r := NewFacetsScaleActionsResource()
 	_, typ := resourceSchema(t, r)
 
