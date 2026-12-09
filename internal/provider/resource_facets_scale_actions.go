@@ -38,9 +38,11 @@ const (
 	releaseTypeScaleDown = "scale-down"
 	releaseTypeScaleUp   = "scale-up"
 
-	// A prefix distinct from facets_actions', so a pair named "deployment" never
-	// shares a Secret with an action whose display name is "deployment".
-	scaleCredentialsSecretPrefix = "facets-scale-creds"
+	// Must start with "facets-action-creds-": the control plane's release-pod-guard
+	// admission policy lets release pods write only Secrets with that prefix. The
+	// "scale-" part keeps it apart from facets_actions' Secrets, whose suffix is a
+	// bare hex hash and so can never begin with "scale-".
+	scaleCredentialsSecretPrefix = credentialsSecretPrefix + "-scale"
 )
 
 func NewFacetsScaleActionsResource() resource.Resource {

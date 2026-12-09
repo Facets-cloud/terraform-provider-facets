@@ -785,3 +785,19 @@ func TestScaleIdentity_ReplaceUnlessImported(t *testing.T) {
 		}
 	}
 }
+
+// Release pods may only write Secrets named facets-action-creds-* (the control
+// plane's release-pod-guard), and the scale Secret must never equal an action's.
+func TestScaleCredentialsSecretNameIsWritableByReleasePods(t *testing.T) {
+	name := scaleCredentialsSecretName("api", "prod", "deployment")
+	if !strings.HasPrefix(name, "facets-action-creds-scale-") {
+		t.Fatalf("scale Secret %q must start with facets-action-creds-scale-", name)
+	}
+	if len(name) > 63 {
+		t.Fatalf("scale Secret %q is longer than 63 characters", name)
+	}
+	action := credentialsSecretName(tekton.GenerateNames("api", "prod", "deployment").TaskName)
+	if name == action {
+		t.Fatalf("scale Secret %q collides with the facets_actions Secret", name)
+	}
+}

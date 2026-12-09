@@ -17,7 +17,7 @@ The resource creates two Tekton **Tasks** in the `tekton-pipelines` namespace (o
 
 Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. The provider also orders its writes so that no failure leaves a scale-down Task without its scale-up: it creates and updates the scale-up first, and deletes the scale-down first, then the scale-up, then the credentials Secret, stopping at the first failure so a retry picks up where it left off.
 
-Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them. It is also deleted when an update resolves no credentials, so old ones do not linger, and when a failed create leaves no Task behind that uses it.
+Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-action-creds-scale-<hash>` (the `facets-action-creds-` prefix is the only Secret name release pods may write), is shared by both Tasks and deleted with them. It is also deleted when an update resolves no credentials, so old ones do not linger, and when a failed create leaves no Task behind that uses it.
 
 ## Writing the steps
 
