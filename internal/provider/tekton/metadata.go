@@ -12,6 +12,12 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
+// ReleaseTypeLabel marks a Task the control plane runs itself during a
+// SCALE_DOWN or SCALE_UP release. Only facets_scale_actions may set it: the
+// control plane runs every Task carrying it unattended, so an action that set it
+// through custom labels would be run with no scale-up to restore what it did.
+const ReleaseTypeLabel = "facets.cloud/release-type"
+
 // ResourceMetadata contains the metadata for a Tekton resource
 type ResourceMetadata struct {
 	DisplayName   string
@@ -21,6 +27,8 @@ type ResourceMetadata struct {
 	ClusterID     string
 	IsCloudAction bool
 	CustomLabels  map[string]string
+	// ReleaseType, when set, is written as ReleaseTypeLabel.
+	ReleaseType string
 }
 
 // NewResourceMetadata creates ResourceMetadata with cluster ID from environment
@@ -52,7 +60,9 @@ func (m *ResourceMetadata) Labels() map[string]string {
 	// either one being invalid fails the whole apply, not just that label.
 	for k, v := range m.CustomLabels {
 		key := SanitizeLabelKey(k)
-		if key == "" {
+		// Schema validation rejects the reserved key, but skips values unknown at
+		// plan time, so it is dropped here as well.
+		if key == "" || key == ReleaseTypeLabel {
 			continue
 		}
 		labels[key] = SanitizeLabelValue(v)
@@ -70,6 +80,9 @@ func (m *ResourceMetadata) Labels() map[string]string {
 	labels["environment_unique_name"] = SanitizeLabelValue(m.EnvUniqueName)
 	labels["cluster_id"] = SanitizeLabelValue(m.ClusterID)
 	labels["cloud_action"] = formatBool(m.IsCloudAction)
+	if m.ReleaseType != "" {
+		labels[ReleaseTypeLabel] = m.ReleaseType
+	}
 
 	return labels
 }

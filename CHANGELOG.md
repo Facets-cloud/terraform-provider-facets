@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
+
+  **Pairing is enforced, not documented.** Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. Writes are ordered so no failure leaves a scale-down Task on its own: create and update touch the scale-up first (a failed scale-down create rolls the scale-up back), and delete removes the scale-down first, the scale-up only once it is gone.
+
+  Other details:
+  - Task names hash `facets_resource_name`, the environment and the stable `name` (plus `-scale-down` / `-scale-up`), not the display names, so renaming the text shown in Facets updates the Tasks in place. Changing `name`, `facets_resource_name` or `facets_environment` replaces both.
+  - Same step schema, generated labels, `cloud_action` and credentials mechanism as `facets_actions`; one credentials Secret, `facets-scale-creds-<hash>`, is shared by both Tasks and deleted with them. No `params`: the control plane passes none.
+  - Either Task missing on refresh removes the pair from state, and the next apply recreates it, adopting the surviving half.
+  - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped pair by checking each Task's release-type label.
+
 - **`facets_actions`** — one action resource for every cloud, replacing the need for a separate resource type per provider.
 
   **Credentials never reach the rendered Task.** Whatever supplies them, the provider writes them to a Kubernetes Secret and attaches it to every step with `envFrom`, so the Task carries only a `secretRef`. Two sources, in precedence order: the `credentials` map on the resource, which a module fills from its own `cloud_account` input, and variables prefixed `FACETS_ACTION_CRED_` in the provider's own environment.
@@ -42,7 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is also a **no-op on anything Kubernetes already accepts**, so every action that works today keeps the identical label. Without that guard the transformation rewrote legal values — `restart--db` collapsed to `restart-db` — which would have forced an in-place Task update and broken lookups matching on `display_name`. Asserted by a regression test.
 
 ### Compatibility
-Additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix above, which turns a previously failing configuration into a working one. No schema changes to existing resources.
+`facets_actions` and `facets_tekton_action_kubernetes` now reject `facets.cloud/release-type` in `labels` at plan time, and the label builder drops it from custom labels. A configuration setting it fails to plan; it was never meaningful before the control plane began selecting on it.
+
+Otherwise additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix above, which turns a previously failing configuration into a working one. No schema changes to existing resources.
 
 ## [1.2.1] - 2026-05-14
 

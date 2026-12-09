@@ -102,6 +102,7 @@ func (p *FacetsProvider) Resources(ctx context.Context) []func() resource.Resour
 		NewTektonActionKubernetesResource,
 		NewTektonActionAWSResource,
 		NewFacetsActionsResource,
+		NewFacetsScaleActionsResource,
 	}
 }
 

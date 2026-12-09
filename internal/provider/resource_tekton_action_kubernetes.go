@@ -142,9 +142,11 @@ func (r *TektonActionKubernetesResource) Schema(ctx context.Context, req resourc
 				Description: "Custom labels to apply to the Tekton Task and StepAction resources. " +
 					"These labels are merged with auto-generated labels (display_name, resource_name, " +
 					"resource_kind, environment_unique_name, cluster_id). Auto-generated labels take " +
-					"precedence and cannot be overwritten.",
+					"precedence and cannot be overwritten. `" + tekton.ReleaseTypeLabel + "` is reserved " +
+					"for facets_scale_actions.",
 				Optional:    true,
 				ElementType: types.StringType,
+				Validators:  []validator.Map{noReservedLabels{}},
 			},
 			"steps": schema.ListNestedAttribute{
 				Description: "List of steps for the Tekton Task",
