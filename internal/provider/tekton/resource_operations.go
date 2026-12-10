@@ -110,3 +110,65 @@ func (r *ResourceOperations) GetResource(ctx context.Context, namespace, name, g
 
 	return r.client.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 }
+
+// ClaimOutcome is the result of CreateOrAdopt.
+type ClaimOutcome int
+
+const (
+	// ClaimCreated means the object did not exist and was created.
+	ClaimCreated ClaimOutcome = iota
+	// ClaimAdopted means an object of that name already existed, belonged to
+	// the caller, and was updated in place to the desired spec.
+	ClaimAdopted
+	// ClaimTaken means an object of that name already exists and belongs to
+	// something else. It was not modified.
+	ClaimTaken
+)
+
+// CreateOrAdopt creates obj, and on AlreadyExists decides with owns whether the
+// existing object is the caller's own -- left behind by an earlier apply whose
+// state was never saved, say. Its own is updated in place (ClaimAdopted), so
+// apply retries stay safe; anyone else's is left untouched (ClaimTaken) and the
+// caller picks another name.
+//
+// Unlike CreateResource, which adopts unconditionally and so silently
+// overwrites whatever happens to hold the name, this never writes to an object
+// owns rejects.
+func (r *ResourceOperations) CreateOrAdopt(
+	ctx context.Context, obj *unstructured.Unstructured, gvr k8sschema.GroupVersionResource,
+	owns func(existing *unstructured.Unstructured) bool,
+) (ClaimOutcome, error) {
+	namespace, name := obj.GetNamespace(), obj.GetName()
+	client := r.client.Resource(gvr).Namespace(namespace)
+
+	// Bounded: the object can be deleted between a failed Create and the Get,
+	// in which case the name is free again and Create is retried.
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		_, err := client.Create(ctx, obj, metav1.CreateOptions{})
+		if err == nil {
+			return ClaimCreated, nil
+		}
+		if !k8serrors.IsAlreadyExists(err) {
+			return ClaimTaken, err
+		}
+
+		current, err := client.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return ClaimTaken, fmt.Errorf("could not read existing %s %s/%s: %w", gvr.Resource, namespace, name, err)
+		}
+		if !owns(current) {
+			return ClaimTaken, nil
+		}
+
+		obj.SetResourceVersion(current.GetResourceVersion())
+		if _, err := client.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+			return ClaimTaken, fmt.Errorf("could not adopt existing %s %s/%s: %w", gvr.Resource, namespace, name, err)
+		}
+		return ClaimAdopted, nil
+	}
+	return ClaimTaken, fmt.Errorf("%s %s/%s kept disappearing between create and read; retry the apply", gvr.Resource, namespace, name)
+}

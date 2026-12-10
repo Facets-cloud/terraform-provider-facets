@@ -5,7 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - Unreleased
+
+### Added
+- **Action results** — every `facets_actions` action can return one JSON object to Facets.
+
+  The schema is **not** in Terraform. A module declares the actions that return output in its `facets.yaml`, keyed by the action's `name`, each with a registered output type:
+
+  ```yaml
+  actions:
+    scale_up:
+      output_type: '@outputs/scale_result'
+  ```
+
+  Facets validates the result strictly against that output type's attributes, and fails the run on any mismatch. `raptor module validate` checks the `facets.yaml` declaration against the module's `facets_actions` before upload.
+
+  The provider's part is the plumbing, on **every** `facets_actions` Task:
+  - the annotation `facets.cloud/action-name`, the raw `name`;
+  - the annotation `facets.cloud/action-title`, when `title` is set;
+  - a `facets_result` Task result;
+  - `FACETS_RESULT_FILE=$(results.facets_result.path)` as the last env of every step.
+
+  The script writes one JSON object there, under roughly 3.5 KB.
+
+  ```
+  script  ->  $FACETS_RESULT_FILE  ->  Task result facets_result  ->  TaskRun status.results  ->  Facets validates against facets.yaml actions.<name>.output_type
+  ```
+
+  - `FACETS_RESULT_FILE` is reserved: a step that sets it fails validation.
+  - Steps share one result file: a plain `>` from a later step replaces an earlier one. Merge with `jq '. + {k: $v}' "$FACETS_RESULT_FILE"` to build the object across steps.
+  - Not added to the deprecated `facets_tekton_action_kubernetes` or `facets_tekton_action_aws`, nor to `facets_scale_actions`.
+- **`title` on `facets_actions`** — what Facets shows for the action. Setting it makes `name` an identifier, and then `name` must be snake_case (`^[a-z][a-z0-9_]{0,62}$`); a violation fails the plan. Only an action with a title and a snake_case name can be declared in `facets.yaml` `actions:`, and so return a result.
+
+  Without `title` (old style), `name` is not checked and works as before. The plan warns on create and on rename.
+- **`result_contract`** (computed) — the result plumbing the Task carries: `v1`, or `""` for a Task rendered by 1.4 or earlier. It is always planned as `v1`.
+
+### Changed
+- **`facets_actions` Task names are fixed at creation.** `task_name` (and with it `id` and `credentials_secret`) is chosen in Create and kept in state; `UseStateForUnknown` keeps all three known in update plans. New actions hash resource kind, resource name, environment and action name. **Existing actions keep their Task and Secret names**: nothing is recreated. State without a `task_name` falls back to the original formula.
+- **Import** restores `name` verbatim from the `facets.cloud/action-name` annotation, and restores `title` and `result_contract` from the Task. A Task last rendered by an earlier version has no annotation, so `name` is still left to be supplied, never taken from the lossy `display_name` label.
+
+### Fixed
+- **`facets_actions` with the same name on two resources of different kinds collided.** The Task name hashed resource name, environment and action name but not the kind, so `postgres/main` and `redis/main` each declaring `Restart` got one Task. New actions include the kind.
+- **`facets_actions` Create silently overwrote another action's Task** when the name was taken. Create now adopts a Task only when its labels and `facets.cloud/action-name` annotation (or `display_name` label, for older Tasks) say it is this action's own. Otherwise it tries `<hash>-2` … `<hash>-20`, then fails with a clear error. The credentials Secret follows the chosen name and is only written once the name is claimed, so another action's credentials are never overwritten.
+- **Renaming a `facets_actions` action failed the apply** with `failed to get current resource … not found`, and orphaned the old Task and Secret. Update derived the Task name again from the new name and looked for a Task under it. Changing `name`, `title`, `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` is now an in-place update of the same Task.
+- **`terraform import` of `facets_tekton_action_kubernetes` and `facets_actions` failed with `Value Conversion Error`** on the attributes import cannot reconstruct (`facets_environment`, `facets_resource`, `steps`, `params`, `labels`, ...). Import now writes only the attributes it recovers and leaves the rest null.
+- Validation no longer fails with a `Value Conversion Error` when `steps` is a known list with an unknown element, such as `steps = [var.ok ? local.a : local.b]`.
+
+### Compatibility
+**The first plan after upgrading shows one in-place update (`~`) per `facets_actions` resource**, on `result_contract`. It adds the result plumbing (Task result, env, name annotation) to Tasks rendered by 1.4 or earlier. It is never a replacement: Task and Secret names do not change, and after that apply there is no further diff. Put it in release notes, because customers see it in every environment's next plan.
+
+Nothing else changes for existing configurations: an action without `title` keeps any name it has. Converting an action to the new style (`name = "scale_up"`, `title = "Scale Up"`) is an in-place update. `facets_tekton_action_aws`, `facets_tekton_action_kubernetes` and `facets_scale_actions` are unchanged.
+
+## [1.4.0] - 2026-12-10
+
+Covers 1.3.0 and 1.4.0.
 
 ### Added
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
