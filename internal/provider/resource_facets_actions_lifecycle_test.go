@@ -1,0 +1,690 @@
+package provider
+
+import (
+	"context"
+	"encoding/base64"
+	"strings"
+	"testing"
+
+	"github.com/facets-cloud/terraform-provider-facets/internal/provider/tekton"
+	"github.com/facets-cloud/terraform-provider-facets/internal/provider/tekton/testfake"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+)
+
+// Lifecycle tests for how facets_actions names its Task: chosen once at
+// creation, never derived again, never taken from another action, and kept
+// across renames and provider upgrades.
+
+const lifecycleNS = "tekton-pipelines"
+
+// actionArgs is one facets_actions configuration plus the computed values a
+// state or plan carries. A nil computed value is null; tftypes.UnknownValue is
+// unknown.
+type actionArgs struct {
+	name, resourceName, env, kind string
+	resultSchema                  interface{}
+	taskName, id, credsSecret     interface{}
+	computedNull                  bool // config: computed-only and defaulted attributes null
+}
+
+func baseArgs() actionArgs {
+	return actionArgs{name: testActionName, resourceName: "db", env: "dev", kind: "postgres"}
+}
+
+// withTask returns a with the computed values state records for taskName.
+func (a actionArgs) withTask(taskName string) actionArgs {
+	a.taskName = taskName
+	a.id = lifecycleNS + "/" + taskName
+	a.credsSecret = credentialsSecretName(taskName)
+	return a
+}
+
+func (a actionArgs) unknownComputed() actionArgs {
+	a.taskName, a.id, a.credsSecret = tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue
+	return a
+}
+
+func actionRaw(ctx context.Context, s schema.Schema, a actionArgs) tftypes.Value {
+	envType := s.Attributes["facets_environment"].GetType().TerraformType(ctx)
+	resType := s.Attributes["facets_resource"].GetType().TerraformType(ctx)
+	vals := map[string]tftypes.Value{
+		"name":                 tftypes.NewValue(tftypes.String, a.name),
+		"facets_resource_name": tftypes.NewValue(tftypes.String, a.resourceName),
+		"facets_environment": tftypes.NewValue(envType, map[string]tftypes.Value{
+			"unique_name": tftypes.NewValue(tftypes.String, a.env),
+		}),
+		"facets_resource": tftypes.NewValue(resType, map[string]tftypes.Value{
+			"kind": tftypes.NewValue(tftypes.String, a.kind),
+		}),
+		"namespace":     tftypes.NewValue(tftypes.String, lifecycleNS),
+		"result_schema": tftypes.NewValue(tftypes.String, a.resultSchema),
+		"steps":         stepsRaw(ctx, s, stepRaw(ctx, s, "run", nil)),
+	}
+	if !a.computedNull {
+		vals["cloud_action"] = tftypes.NewValue(tftypes.Bool, false)
+		vals["task_name"] = tftypes.NewValue(tftypes.String, a.taskName)
+		vals["id"] = tftypes.NewValue(tftypes.String, a.id)
+		vals["credentials_secret"] = tftypes.NewValue(tftypes.String, a.credsSecret)
+	}
+	return rawFromSchema(ctx, s, vals)
+}
+
+func actionsWithFake(creds map[string]string, seed ...runtime.Object) (*FacetsActionsResource, *dynamicfake.FakeDynamicClient) {
+	c := testfake.NewClient(seed...)
+	return &FacetsActionsResource{
+		clientFactory: func() (dynamic.Interface, error) { return c, nil },
+		credsFromEnv:  func() (map[string]string, error) { return creds, nil },
+	}, c
+}
+
+func doCreate(ctx context.Context, t *testing.T, r *FacetsActionsResource, a actionArgs) (FacetsActionsResourceModel, diag.Diagnostics) {
+	t.Helper()
+	s := contractSchema(ctx, t, r)
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: actionRaw(ctx, s, a.unknownComputed())}}, resp)
+	var m FacetsActionsResourceModel
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	}
+	return m, resp.Diagnostics
+}
+
+func doUpdate(ctx context.Context, t *testing.T, r *FacetsActionsResource, prior, planned actionArgs) FacetsActionsResourceModel {
+	t.Helper()
+	s := contractSchema(ctx, t, r)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, prior)}}
+	r.Update(ctx, resource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: s, Raw: actionRaw(ctx, s, planned)},
+		State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, prior)},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update: %v", resp.Diagnostics)
+	}
+	var m FacetsActionsResourceModel
+	if d := resp.State.Get(ctx, &m); d.HasError() {
+		t.Fatalf("reading state: %v", d)
+	}
+	return m
+}
+
+func getLifecycleTask(ctx context.Context, t *testing.T, c dynamic.Interface, name string) *unstructured.Unstructured {
+	t.Helper()
+	task, err := c.Resource(testfake.TaskGVR).Namespace(lifecycleNS).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading Task %s: %v", name, err)
+	}
+	return task
+}
+
+func taskNames(ctx context.Context, t *testing.T, c dynamic.Interface) []string {
+	t.Helper()
+	list, err := c.Resource(testfake.TaskGVR).Namespace(lifecycleNS).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("listing Tasks: %v", err)
+	}
+	out := []string{}
+	for _, item := range list.Items {
+		out = append(out, item.GetName())
+	}
+	return out
+}
+
+func secretExists(ctx context.Context, t *testing.T, c dynamic.Interface, name string) bool {
+	t.Helper()
+	_, err := c.Resource(testfake.SecretGVR).Namespace(lifecycleNS).Get(ctx, name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatalf("reading Secret %s: %v", name, err)
+	}
+	return err == nil
+}
+
+// renderedTask is what facets_actions renders for a under taskName -- a Task
+// an earlier apply left in the cluster.
+func renderedTask(ctx context.Context, t *testing.T, a actionArgs, taskName string) *unstructured.Unstructured {
+	t.Helper()
+	r, _ := actionsWithFake(nil)
+	s := contractSchema(ctx, t, r)
+	var m FacetsActionsResourceModel
+	if d := (tfsdk.Plan{Schema: s, Raw: actionRaw(ctx, s, a.unknownComputed())}).Get(ctx, &m); d.HasError() {
+		t.Fatalf("decoding: %v", d)
+	}
+	task, d := r.buildTask(ctx, &m, taskName)
+	if d.HasError() {
+		t.Fatalf("buildTask: %v", d)
+	}
+	return task
+}
+
+func legacyTaskName(a actionArgs) string {
+	return tekton.GenerateNames(a.resourceName, a.env, a.name).TaskName
+}
+
+// --- Create ---------------------------------------------------------------
+
+func TestFacetsActionsCreate_NewFormulaAndAnnotation(t *testing.T) {
+	ctx := context.Background()
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"})
+	a := baseArgs()
+
+	m, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	want := tekton.GenerateActionTaskName("postgres", "db", "dev", testActionName)
+	if m.TaskName.ValueString() != want {
+		t.Errorf("task_name = %v, want %q", m.TaskName, want)
+	}
+	if m.ID.ValueString() != lifecycleNS+"/"+want || m.CredentialsSecret.ValueString() != credentialsSecretName(want) {
+		t.Errorf("id/credentials_secret not derived from task_name: %v %v", m.ID, m.CredentialsSecret)
+	}
+	if !secretExists(ctx, t, c, credentialsSecretName(want)) {
+		t.Error("credentials Secret not created")
+	}
+
+	// The raw name is annotated without result_schema, and is not mistaken for
+	// a result contract.
+	task := getLifecycleTask(ctx, t, c, want)
+	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
+		t.Errorf("action-name annotation = %q, want %q", got, testActionName)
+	}
+	assertNoContract(t, task)
+	if !m.ResultSchema.IsNull() {
+		t.Errorf("result_schema = %v, want null", m.ResultSchema)
+	}
+}
+
+// postgres/db and redis/db both declaring the same action used to hash to one
+// Task, and Create silently overwrote it. A Task under our name that belongs to
+// another action is left alone and the next candidate taken.
+func TestFacetsActionsCreate_CollisionWithAnotherActionTakesNextName(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	base := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
+
+	other := a
+	other.kind = "redis"
+	theirs := renderedTask(ctx, t, other, base)
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, theirs,
+		testfake.Secret(lifecycleNS, credentialsSecretName(base), map[string]string{"TOKEN": "theirs"}, nil))
+
+	m, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	if m.TaskName.ValueString() != base+"-2" {
+		t.Fatalf("task_name = %v, want %q", m.TaskName, base+"-2")
+	}
+	if m.CredentialsSecret.ValueString() != credentialsSecretName(base+"-2") {
+		t.Errorf("credentials_secret = %v, want it to follow the chosen Task name", m.CredentialsSecret)
+	}
+
+	if got := getLifecycleTask(ctx, t, c, base).GetLabels()["resource_kind"]; got != "redis" {
+		t.Errorf("the other action's Task was overwritten: resource_kind = %q", got)
+	}
+	_, data := secretData(ctx, t, c, credentialsSecretName(base))
+	if data["TOKEN"] != "theirs" {
+		t.Errorf("the other action's Secret was overwritten: %v", data)
+	}
+	if got := getLifecycleTask(ctx, t, c, base+"-2").GetLabels()["resource_kind"]; got != "postgres" {
+		t.Errorf("our Task has resource_kind %q", got)
+	}
+}
+
+// A Task this action itself left behind (an apply whose state was never saved)
+// is adopted, so retries converge instead of piling up suffixed copies.
+func TestFacetsActionsCreate_AdoptsItsOwnTask(t *testing.T) {
+	for _, withAnnotation := range []bool{true, false} {
+		name := "annotated"
+		if !withAnnotation {
+			name = "display_name label only"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			a := baseArgs()
+			base := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
+			stale := renderedTask(ctx, t, a, base)
+			unstructured.RemoveNestedField(stale.Object, "spec", "steps")
+			if !withAnnotation {
+				stale.SetAnnotations(nil)
+			}
+			r, c := actionsWithFake(nil, stale)
+
+			m, diags := doCreate(ctx, t, r, a)
+			if diags.HasError() {
+				t.Fatalf("Create: %v", diags)
+			}
+			if m.TaskName.ValueString() != base {
+				t.Errorf("task_name = %v, want the adopted %q", m.TaskName, base)
+			}
+			if names := taskNames(ctx, t, c); len(names) != 1 {
+				t.Errorf("want exactly the adopted Task, got %v", names)
+			}
+			if steps, _, _ := unstructured.NestedSlice(getLifecycleTask(ctx, t, c, base).Object, "spec", "steps"); len(steps) != 1 {
+				t.Errorf("adopted Task not re-rendered: %d steps", len(steps))
+			}
+		})
+	}
+}
+
+func TestFacetsActionsCreate_NoFreeName(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	base := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
+	other := a
+	other.kind = "redis"
+	var seed []runtime.Object
+	for i := 1; i <= tekton.MaxActionTaskNameAttempts; i++ {
+		seed = append(seed, renderedTask(ctx, t, other, tekton.ActionTaskNameCandidate(base, i)))
+	}
+	r, _ := actionsWithFake(nil, seed...)
+
+	_, diags := doCreate(ctx, t, r, a)
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "already belongs to another action") {
+		t.Fatalf("expected a clear no-free-name error, got %v", diags)
+	}
+}
+
+// The Task is created before its Secret (the Task decides the name); if the
+// Secret then fails, a Task this apply created is removed again rather than
+// left referencing a Secret that does not exist.
+func TestFacetsActionsCreate_SecretFailureRollsBackCreatedTask(t *testing.T) {
+	ctx := context.Background()
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"})
+	testfake.WithError(c, "create", testfake.SecretGVR, testfake.ErrForbidden(testfake.SecretGVR, "x"))
+
+	_, diags := doCreate(ctx, t, r, baseArgs())
+	if !diags.HasError() {
+		t.Fatal("expected the Secret failure to fail Create")
+	}
+	if names := taskNames(ctx, t, c); len(names) != 0 {
+		t.Errorf("Task left behind after the Secret failed: %v", names)
+	}
+}
+
+// --- Update ---------------------------------------------------------------
+
+// An action created by an earlier provider has a Task named by the original
+// formula. Updating it keeps that name and that Secret: nothing is recreated.
+func TestFacetsActionsUpdate_OldFormulaTaskNameIsKept(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	old := legacyTaskName(a)
+	existing := renderedTask(ctx, t, a, old)
+	existing.SetAnnotations(nil) // rendered before every Task carried one
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, existing)
+
+	prior := a.withTask(old)
+	planned := prior
+	planned.resultSchema = `{"type":"object"}`
+	m := doUpdate(ctx, t, r, prior, planned)
+
+	if m.TaskName.ValueString() != old || m.CredentialsSecret.ValueString() != credentialsSecretName(old) ||
+		m.ID.ValueString() != lifecycleNS+"/"+old {
+		t.Errorf("computed values changed: task_name=%v id=%v credentials_secret=%v", m.TaskName, m.ID, m.CredentialsSecret)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != old {
+		t.Errorf("want only the original Task, got %v", names)
+	}
+	task := getLifecycleTask(ctx, t, c, old)
+	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
+		t.Errorf("action-name annotation = %q after update", got)
+	}
+	assertContract(t, task, testActionName, `{"type":"object"}`)
+	if !secretExists(ctx, t, c, credentialsSecretName(old)) {
+		t.Error("Secret not written under the existing name")
+	}
+}
+
+// Renaming an action, or changing its kind, resource or environment, updates
+// the same Task in place. It used to fail: Update derived the name again and
+// looked for a Task under the new one.
+func TestFacetsActionsUpdate_IdentityChangesKeepTheTask(t *testing.T) {
+	changes := map[string]func(*actionArgs){
+		"name":          func(a *actionArgs) { a.name = "Restart DB" },
+		"kind":          func(a *actionArgs) { a.kind = "mysql" },
+		"resource name": func(a *actionArgs) { a.resourceName = "primary" },
+		"environment":   func(a *actionArgs) { a.env = "staging" },
+	}
+	for what, change := range changes {
+		t.Run(what, func(t *testing.T) {
+			ctx := context.Background()
+			r, c := actionsWithFake(map[string]string{"TOKEN": "x"})
+			a := baseArgs()
+			created, diags := doCreate(ctx, t, r, a)
+			if diags.HasError() {
+				t.Fatalf("Create: %v", diags)
+			}
+			taskName := created.TaskName.ValueString()
+
+			prior := a.withTask(taskName)
+			planned := prior // UseStateForUnknown carries the computed values
+			change(&planned)
+			m := doUpdate(ctx, t, r, prior, planned)
+
+			if m.TaskName.ValueString() != taskName || m.CredentialsSecret.ValueString() != credentialsSecretName(taskName) {
+				t.Errorf("task_name/credentials_secret changed: %v %v", m.TaskName, m.CredentialsSecret)
+			}
+			if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != taskName {
+				t.Errorf("want only the original Task, got %v", names)
+			}
+			task := getLifecycleTask(ctx, t, c, taskName)
+			labels := task.GetLabels()
+			if labels["display_name"] != tekton.SanitizeLabelValue(planned.name) ||
+				labels["resource_kind"] != planned.kind ||
+				labels["resource_name"] != planned.resourceName ||
+				labels["environment_unique_name"] != planned.env {
+				t.Errorf("labels not updated: %v", labels)
+			}
+			if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != planned.name {
+				t.Errorf("action-name annotation = %q, want %q", got, planned.name)
+			}
+		})
+	}
+}
+
+// State without task_name falls back to the original formula, so the action
+// keeps the Task it was created with.
+func TestFacetsActionsUpdate_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	old := legacyTaskName(a)
+	r, c := actionsWithFake(nil, renderedTask(ctx, t, a, old))
+
+	prior := a // task_name, id, credentials_secret null
+	planned := a.unknownComputed()
+	planned.resultSchema = `{"type":"object"}`
+	m := doUpdate(ctx, t, r, prior, planned)
+
+	if m.TaskName.ValueString() != old {
+		t.Errorf("task_name = %v, want the legacy %q", m.TaskName, old)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != old {
+		t.Errorf("want only the original Task, got %v", names)
+	}
+}
+
+// --- Read / import ----------------------------------------------------------
+
+// The action-name annotation on its own is not a result contract:
+// result_schema stays null, and import still recovers the name losslessly.
+func TestFacetsActionsReadAndImport_AnnotationWithoutResultSchema(t *testing.T) {
+	ctx := context.Background()
+	r, _ := actionsWithFake(nil)
+	a := baseArgs()
+	created, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	taskName := created.TaskName.ValueString()
+	s := contractSchema(ctx, t, r)
+
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, a.withTask(taskName))}}
+	r.Read(ctx, resource.ReadRequest{State: readResp.State}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", readResp.Diagnostics)
+	}
+	if rs := getString(ctx, t, readResp.State, "result_schema"); !rs.IsNull() {
+		t.Errorf("result_schema after Read = %v, want null", rs)
+	}
+
+	importResp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: lifecycleNS + "/" + taskName}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState: %v", importResp.Diagnostics)
+	}
+	if got := getString(ctx, t, importResp.State, "name"); got.ValueString() != testActionName {
+		t.Errorf("imported name = %v, want %q", got, testActionName)
+	}
+	if got := getString(ctx, t, importResp.State, "result_schema"); !got.IsNull() {
+		t.Errorf("imported result_schema = %v, want null", got)
+	}
+}
+
+// Read on state without task_name records the Task it has always managed
+// rather than failing to look up an empty name.
+func TestFacetsActionsRead_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	old := legacyTaskName(a)
+	r, _ := actionsWithFake(nil, renderedTask(ctx, t, a, old))
+	s := contractSchema(ctx, t, r)
+
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, a)}}
+	r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", resp.Diagnostics)
+	}
+	if got := getString(ctx, t, resp.State, "task_name"); got.ValueString() != old {
+		t.Errorf("task_name = %v, want %q", got, old)
+	}
+}
+
+// --- Plan, through the real framework -------------------------------------
+
+// planAction runs PlanResourceChange through the provider server, so schema
+// plan modifiers, defaults and ModifyPlan all apply exactly as under Terraform.
+// proposed stands in for Terraform core's proposed new state: configuration,
+// with computed values carried over from prior state.
+func planAction(ctx context.Context, t *testing.T, prior, proposed actionArgs) (planned tftypes.Value, requiresReplace []*tftypes.AttributePath) {
+	t.Helper()
+	server := providerserver.NewProtocol6(New("test")())()
+	s := contractSchema(ctx, t, NewFacetsActionsResource())
+	typ := s.Type().TerraformType(ctx)
+
+	dv := func(v tftypes.Value) *tfprotov6.DynamicValue {
+		d, err := tfprotov6.NewDynamicValue(typ, v)
+		if err != nil {
+			t.Fatalf("encoding: %v", err)
+		}
+		return &d
+	}
+	config := proposed
+	config.computedNull = true
+
+	if _, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{}); err != nil {
+		t.Fatalf("GetProviderSchema: %v", err)
+	}
+	resp, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "facets_actions",
+		PriorState:       dv(actionRaw(ctx, s, prior)),
+		ProposedNewState: dv(actionRaw(ctx, s, proposed)),
+		Config:           dv(actionRaw(ctx, s, config)),
+	})
+	if err != nil {
+		t.Fatalf("PlanResourceChange: %v", err)
+	}
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("PlanResourceChange: %s: %s", d.Summary, d.Detail)
+		}
+	}
+	planned, err = resp.PlannedState.Unmarshal(typ)
+	if err != nil {
+		t.Fatalf("decoding plan: %v", err)
+	}
+	return planned, resp.RequiresReplace
+}
+
+func plannedString(t *testing.T, v tftypes.Value, attr string) tftypes.Value {
+	t.Helper()
+	var m map[string]tftypes.Value
+	if err := v.As(&m); err != nil {
+		t.Fatalf("plan is not an object: %v", err)
+	}
+	return m[attr]
+}
+
+// After upgrading the provider, an existing action -- Task named by the
+// original formula -- plans with no diff at all.
+func TestFacetsActionsPlan_UpgradeIsNoOp(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	state := a.withTask(legacyTaskName(a))
+
+	planned, replace := planAction(ctx, t, state, state)
+	s := contractSchema(ctx, t, NewFacetsActionsResource())
+	if want := actionRaw(ctx, s, state); !planned.Equal(want) {
+		diffs, _ := planned.Diff(want)
+		t.Errorf("upgrade produced a diff: %v", diffs)
+	}
+	if len(replace) != 0 {
+		t.Errorf("upgrade requires replacement: %v", replace)
+	}
+}
+
+// Identity changes plan as in-place updates with task_name, id and
+// credentials_secret known and unchanged -- not "(known after apply)", and no
+// replacement.
+func TestFacetsActionsPlan_IdentityChangesAreInPlace(t *testing.T) {
+	changes := map[string]func(*actionArgs){
+		"name":          func(a *actionArgs) { a.name = "Restart DB" },
+		"kind":          func(a *actionArgs) { a.kind = "mysql" },
+		"resource name": func(a *actionArgs) { a.resourceName = "primary" },
+		"environment":   func(a *actionArgs) { a.env = "staging" },
+		"result_schema": func(a *actionArgs) { a.resultSchema = `{"type":"object"}` },
+	}
+	for what, change := range changes {
+		t.Run(what, func(t *testing.T) {
+			ctx := context.Background()
+			a := baseArgs()
+			taskName := legacyTaskName(a)
+			state := a.withTask(taskName)
+			proposed := state
+			change(&proposed)
+
+			planned, replace := planAction(ctx, t, state, proposed)
+			if len(replace) != 0 {
+				t.Errorf("requires replacement: %v", replace)
+			}
+			for attr, want := range map[string]string{
+				"task_name":          taskName,
+				"id":                 lifecycleNS + "/" + taskName,
+				"credentials_secret": credentialsSecretName(taskName),
+			} {
+				if got := plannedString(t, planned, attr); !got.Equal(tftypes.NewValue(tftypes.String, want)) {
+					t.Errorf("planned %s = %v, want %q", attr, got, want)
+				}
+			}
+		})
+	}
+}
+
+// The env-scoped Secret migration still plans: credentials_secret moves to the
+// per-action name while task_name stays.
+func TestFacetsActionsPlan_LegacySecretNameMigrates(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	taskName := legacyTaskName(a)
+	state := a.withTask(taskName)
+	state.credsSecret = "facets-action-creds-7811c0a8daaf96f2"
+
+	planned, _ := planAction(ctx, t, state, state)
+	if got := plannedString(t, planned, "credentials_secret"); !got.Equal(tftypes.NewValue(tftypes.String, credentialsSecretName(taskName))) {
+		t.Errorf("planned credentials_secret = %v", got)
+	}
+	if got := plannedString(t, planned, "task_name"); !got.Equal(tftypes.NewValue(tftypes.String, taskName)) {
+		t.Errorf("planned task_name = %v", got)
+	}
+}
+
+// State without task_name plans the name its Task was created under, which is
+// what Update then writes.
+func TestFacetsActionsPlan_EmptyTaskNamePlansLegacyName(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	planned, replace := planAction(ctx, t, a, a)
+	if len(replace) != 0 {
+		t.Errorf("requires replacement: %v", replace)
+	}
+	if got := plannedString(t, planned, "task_name"); !got.Equal(tftypes.NewValue(tftypes.String, legacyTaskName(a))) {
+		t.Errorf("planned task_name = %v, want %q", got, legacyTaskName(a))
+	}
+}
+
+// Only namespace forces replacement; the computed names carry state forward.
+// Any other attribute gaining a plan modifier should be looked at, since that
+// is how a RequiresReplace would sneak in.
+func TestFacetsActionsSchema_PlanModifiers(t *testing.T) {
+	ctx := context.Background()
+	s := contractSchema(ctx, t, NewFacetsActionsResource())
+	allowed := map[string]string{
+		"namespace":          "destroy and recreate",
+		"id":                 "state",
+		"task_name":          "state",
+		"credentials_secret": "state",
+	}
+	for name, a := range s.Attributes {
+		var mods []string
+		switch at := a.(type) {
+		case schema.StringAttribute:
+			for _, pm := range at.PlanModifiers {
+				mods = append(mods, strings.ToLower(pm.Description(ctx)))
+			}
+		case schema.SingleNestedAttribute:
+			for _, pm := range at.PlanModifiers {
+				mods = append(mods, strings.ToLower(pm.Description(ctx)))
+			}
+			for sub, sa := range at.Attributes {
+				if str, ok := sa.(schema.StringAttribute); ok && len(str.PlanModifiers) > 0 {
+					t.Errorf("%s.%s has plan modifiers", name, sub)
+				}
+			}
+		case schema.BoolAttribute:
+			if len(at.PlanModifiers) > 0 {
+				t.Errorf("%s has plan modifiers", name)
+			}
+		}
+		want, ok := allowed[name]
+		if !ok {
+			if len(mods) > 0 {
+				t.Errorf("%s has plan modifiers %v", name, mods)
+			}
+			continue
+		}
+		if len(mods) != 1 || !strings.Contains(mods[0], want) {
+			t.Errorf("%s plan modifiers = %v, want one mentioning %q", name, mods, want)
+		}
+	}
+}
+
+// --- helpers ----------------------------------------------------------------
+
+func getString(ctx context.Context, t *testing.T, st tfsdk.State, attr string) (v types.String) {
+	t.Helper()
+	if d := st.GetAttribute(ctx, path.Root(attr), &v); d.HasError() {
+		t.Fatalf("reading %s: %v", attr, d)
+	}
+	return v
+}
+
+func secretData(ctx context.Context, t *testing.T, c dynamic.Interface, name string) (*unstructured.Unstructured, map[string]string) {
+	t.Helper()
+	obj, err := c.Resource(testfake.SecretGVR).Namespace(lifecycleNS).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading Secret %s: %v", name, err)
+	}
+	raw, _, _ := unstructured.NestedStringMap(obj.Object, "data")
+	out := map[string]string{}
+	for k, v := range raw {
+		d, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			t.Fatalf("Secret key %q is not base64: %v", k, err)
+		}
+		out[k] = string(d)
+	}
+	return obj, out
+}

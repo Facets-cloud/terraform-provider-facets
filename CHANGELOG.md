@@ -45,8 +45,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Reconciliation compares exactly before writing, so a plan against unchanged credentials performs no write, and a key a module stops supplying is removed rather than left injecting a revoked credential.
   - Rotation converges through `Read`: credentials appear in no attribute, so nothing would otherwise prompt Terraform to call `Update`.
   - `name` is not reconstructed on import from the `display_name` label, which is sanitized and cannot round-trip a name containing rejected characters.
+- **Action results** — `result_schema` on `facets_actions` lets an action return a JSON object to Facets.
+
+  `result_schema` is a JSON Schema (draft-07) for the object, written in Terraform — typically `jsonencode({...})`, or `file()` / a `local` to share one schema across actions. There is no separate action key: the action is identified by its `name`, so renaming it starts a new result history in Facets. When set, the Task gets the annotation `facets.cloud/result-schema` (the schema as compact JSON with sorted keys; its presence is what marks the action as returning a result — no label does), a `facets_result` Task result, and `FACETS_RESULT_FILE=$(results.facets_result.path)` on every user step. The script writes one JSON object there, under roughly 3.5 KB; Facets validates it against the schema. The `facets.cloud/action-name` annotation (the raw `name`, unsanitized), which every `facets_actions` Task carries (see Changed), names the action the result belongs to.
+
+  ```
+  script  ->  $FACETS_RESULT_FILE  ->  Task result facets_result  ->  TaskRun status.results  ->  Facets validates against facets.cloud/result-schema
+  ```
+
+  Other details:
+  - None of the result contract is rendered when `result_schema` is unset — no schema annotation, result or env — so existing actions plan with no diff. The attribute has no default for the same reason.
+  - `result_schema` must be a JSON object; invalid JSON, arrays and scalars fail validation.
+  - The schema annotation is normalized, so reformatting a schema file does not change the Task, and Read keeps the configured form when it is equivalent to what the Task holds, so formatting never shows as drift.
+  - Steps share one result file: a plain `>` from a later step replaces an earlier one. Merge with `jq '. + {k: $v}' "$FACETS_RESULT_FILE"` to build the object across steps.
+  - `FACETS_RESULT_FILE` is reserved while `result_schema` is set; a step that sets it fails validation.
+  - Read and import refresh `result_schema` from the Task, so an out-of-band edit to either annotation (including an `action-name` that no longer matches `name`), or removal of any part of the contract, shows as drift and the next apply rewrites all of it.
+  - Import restores `name` verbatim from the `facets.cloud/action-name` annotation when present. Without it (a Task last rendered by an earlier version), `name` is still left to be supplied.
+  - Validation no longer fails with a `Value Conversion Error` when `steps` is a known list with an unknown element, such as `steps = [var.ok ? local.a : local.b]`; the unknown element is checked once known.
+  - Import of `facets_actions` no longer fails with a `Value Conversion Error` on the attributes it cannot reconstruct (`labels`, `steps`, `params`, ...); they are left null.
+  - Not added to the deprecated `facets_tekton_action_kubernetes` or `facets_tekton_action_aws`.
+
+### Changed
+- **`facets_actions` writes the `facets.cloud/action-name` annotation on every Task**, not only when `result_schema` is set, so import restores `name` losslessly for any action and Create can tell an action's own Task from another's. On its own it is not a result contract: `result_schema` stays null unless the schema annotation and Task result are present as well. Existing Tasks gain it on their next update; upgrading alone shows no diff.
+- **`facets_actions` Task names are fixed at creation.** `task_name` (and with it `id` and `credentials_secret`) is chosen in Create and kept in state; `UseStateForUnknown` keeps all three known in update plans. New actions hash resource kind, resource name, environment and action name. **Existing actions keep their Task and Secret names**: no diff on upgrade, nothing recreated. State without a `task_name` falls back to the original formula.
 
 ### Fixed
+- **`facets_actions` with the same name on two resources of different kinds collided.** The Task name hashed resource name, environment and action name but not the kind, so `postgres/main` and `redis/main` each declaring `Restart` got one Task. New actions include the kind.
+- **`facets_actions` Create silently overwrote another action's Task** when the name was taken. Create now adopts a Task only when its labels and `facets.cloud/action-name` annotation (or `display_name` label, for older Tasks) say it is this action's own; otherwise it tries `<hash>-2` … `<hash>-20` and then fails with a clear error. The credentials Secret follows the chosen name and is only written once the name is claimed, so another action's credentials are never overwritten.
+- **Renaming a `facets_actions` action failed the apply** with `failed to get current resource … not found`, and orphaned the old Task and Secret. Update derived the Task name again from the new name and looked for a Task under it. Changing `name`, `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` is now an in-place update of the same Task.
+- **`terraform import` of `facets_tekton_action_kubernetes` failed with `Value Conversion Error`** on the attributes import cannot reconstruct (`facets_environment`, `facets_resource`, `steps`, `params`, `labels`, ...). Import now writes only the attributes it recovers and leaves the rest null; `name` still comes from the `display_name` label.
 - **An action name containing a space failed the entire apply**, and the same was true of a resource name, kind or environment name. `display_name`, `resource_name`, `resource_kind`, `environment_unique_name` and `cluster_id` were all written to Kubernetes labels unmodified, so any space or other rejected character produced `metadata.labels: Invalid value`. All generated label values are now sanitized, as are user-supplied label keys and values, asserted against Kubernetes' own `IsValidLabelValue` and `IsQualifiedName`. **This affected `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` and predates this release.**
 
   Sanitization is lossy but injective: a value that strips to nothing (a name in a non-Latin script) or that exceeds 63 characters falls back to a digest suffix, so two distinct names never collapse onto one label.
@@ -54,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It is also a **no-op on anything Kubernetes already accepts**, so every action that works today keeps the identical label. Without that guard the transformation rewrote legal values — `restart--db` collapsed to `restart-db` — which would have forced an in-place Task update and broken lookups matching on `display_name`. Asserted by a regression test.
 
 ### Compatibility
-Additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix above, which turns a previously failing configuration into a working one. No schema changes to existing resources.
+Additive. `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the label fix and the `facets_tekton_action_kubernetes` import fix above, which turn previously failing configurations into working ones. No schema changes to existing resources.
 
 ## [1.2.1] - 2026-05-14
 
