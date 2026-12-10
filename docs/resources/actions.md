@@ -24,7 +24,7 @@ An action's Task name is chosen **once, when the action is created**, and kept i
 
 Because the name never changes, **renaming an action — or changing `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` — is an in-place update** of the same Task and Secret, with new labels and annotation. Only `namespace` forces replacement. `task_name`, `id` and `credentials_secret` stay known in such a plan rather than showing as `(known after apply)`.
 
-Actions created by earlier provider versions keep the Task and Secret names they already have (those hashed resource name, environment and action name only): upgrading shows no plan diff and recreates nothing.
+Actions created by earlier provider versions keep the Task and Secret names they already have (those hashed resource name, environment and action name only): upgrading recreates nothing. The only change on upgrade is one in-place update that adds the result plumbing; see [Returning a result](#returning-a-result).
 
 ## Why the source matters
 
@@ -132,25 +132,34 @@ resource "facets_actions" "stop_database" {
 
 The same resource with an AWS step differs only in the image and the script.
 
+## Name and title
+
+Since 1.5.0 an action has two names:
+
+- `title` — what Facets shows, e.g. `Scale Up`. Optional.
+- `name` — the action's identifier. **When `title` is set, `name` must be snake_case**: lowercase letters, digits and underscores, starting with a letter, at most 63 characters (`^[a-z][a-z0-9_]{0,62}$`). A violation fails the plan.
+
+An action without `title` is **old style**: `name` is also what Facets shows, and it is not checked. Old-style actions keep working unchanged, including when a module is deployed to a new resource or environment, but the plan warns on create and on rename, because an old-style action cannot return a result (see below).
+
+**Every new action should set both.** Converting an existing action — `name = "Scale Up"` to `name = "scale_up"` plus `title = "Scale Up"` — is an in-place update of the same Task ([Task naming](#task-naming)); nothing is recreated.
+
 ## Returning a result
 
-An action can hand a JSON object back to Facets. Describe the object with a JSON Schema (draft-07) in `result_schema`:
+An action can hand one JSON object back to Facets. The schema does **not** live in Terraform: the module declares the action in its `facets.yaml`, under the action's `name`, with a registered output type:
+
+```yaml
+actions:
+  db_status:                           # = the facets_actions name, exactly
+    output_type: '@outputs/db_status'  # a registered output type
+```
 
 ```hcl
 resource "facets_actions" "db_status" {
-  name                 = "Database Status"
+  name                 = "db_status"
+  title                = "Database Status"
   facets_resource_name = var.instance_name
   facets_environment   = { unique_name = var.environment_unique_name }
   facets_resource      = { kind = "postgres" }
-
-  result_schema = jsonencode({
-    type     = "object"
-    required = ["instance_id", "status"]
-    properties = {
-      instance_id = { type = "string" }
-      status      = { type = "string" }
-    }
-  })
 
   steps = [{
     name  = "status"
@@ -170,31 +179,22 @@ resource "facets_actions" "db_status" {
 }
 ```
 
-To share one schema between actions, keep it in a file and read it with `file()`, or assign it to a `local`:
+Only a declared action's result is collected, so a returning action needs a `title` and a snake_case `name` — `raptor module validate` checks the pair against `facets.yaml` before upload. Facets validates the result **strictly** against the output type's attributes: an extra key, a missing key, a wrong type or no result at all marks the run failed.
 
-```hcl
-locals {
-  status_schema = file("${path.module}/schemas/status.json")
-}
+**What the provider renders on every `facets_actions` Task**, declared or not:
 
-resource "facets_actions" "primary_status" {
-  # ...
-  result_schema = local.status_schema
-}
-```
-
-The action is identified by its `name`. **Renaming an action starts a new result history in Facets**; results recorded under the old name stay with the old name. (The Task itself is updated in place; see [Task naming](#task-naming).)
-
-**What the provider renders** when `result_schema` is set:
-
-- the annotation `facets.cloud/action-name`, the `name` attribute exactly as written (the `display_name` label is sanitized and cannot carry it). Every Task carries this one, result or not; it only counts as part of the result contract alongside the rest of this list;
-- the annotation `facets.cloud/result-schema`, the schema as compact JSON with sorted keys, so reformatting the schema file does not change the Task. Its presence is what marks the action as returning a result; no label does;
+- the annotation `facets.cloud/action-name`, the `name` attribute exactly as written (the `display_name` label is sanitized and cannot carry it). It is the action's identity in Facets;
+- the annotation `facets.cloud/action-title`, when `title` is set;
 - a Task result `{ name: facets_result, type: string, description: "Facets action result (JSON object)" }`;
-- `FACETS_RESULT_FILE=$(results.facets_result.path)` in the env of every step you declare.
+- `FACETS_RESULT_FILE=$(results.facets_result.path)` as the last env of every step you declare.
+
+No schema is written to the Task. The `facets.cloud/result-schema` annotation written by pre-release builds of this feature is dropped on the next update.
+
+**Upgrading to 1.5.0:** a Task rendered by 1.4 or earlier lacks the result and env above. The computed `result_contract` attribute records what the Task carries (`v1`, or `""` without the plumbing), so **the first plan after upgrading shows one in-place update per `facets_actions` resource** that adds it. It is never a replacement, and once applied there is no further diff.
 
 **Writing the result:**
 
-- Write **one JSON object** to `$FACETS_RESULT_FILE`. Facets validates it against `result_schema`; arrays, strings and other scalars are rejected.
+- Write **one JSON object** to `$FACETS_RESULT_FILE`: the output type's attributes object.
 - Keep it under roughly **3.5 KB**. Tekton stores Task results in the container termination message, which is capped at 4 KB per pod and shared with Tekton's own bookkeeping; a larger result fails the step.
 - Every step writes to the same file, and a plain `>` replaces whatever an earlier step wrote — the last write wins. To build the object across steps, have the first step write it and later steps merge into it:
 
@@ -209,11 +209,8 @@ The action is identified by its `name`. **Renaming an action starts a new result
 
 **Constraints:**
 
-- `result_schema` must be a JSON object (`{...}`); anything else fails validation.
-- `FACETS_RESULT_FILE` is reserved while `result_schema` is set: a step that sets it in `env` fails validation.
-- Out-of-band edits to the schema or action-name annotation, or removal of either annotation or the Task result, show as drift on the next plan, and the next apply rewrites the whole contract.
-
-When `result_schema` is unset none of the result contract is added — no schema annotation, Task result or env — and `result_schema` stays null on refresh. The Task still carries the `facets.cloud/action-name` annotation, like every `facets_actions` Task.
+- `FACETS_RESULT_FILE` is reserved: a step that sets it in `env` fails validation.
+- Removing the Task result or the action-name annotation out of band shows as drift (`result_contract`), and the next apply restores them. Removing the title annotation shows as drift on `title`.
 
 ## Why no StepAction
 
@@ -228,7 +225,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 
 ### Required
 
-- `name` — display name of the action.
+- `name` — the action's name. With `title` set it must be snake_case and is the action's identifier; see [Name and title](#name-and-title).
 - `facets_resource_name` — resource name from the blueprint.
 - `facets_environment` — object with `unique_name`.
 - `facets_resource` — object with `kind`.
@@ -236,8 +233,8 @@ Together those mean a StepAction can only carry credentials whose names the prov
 
 ### Optional
 
+- `title` — what Facets shows. Setting it makes `name` an identifier that must be snake_case. Required to return a result. See [Name and title](#name-and-title).
 - `description` — what the action does.
-- `result_schema` — JSON Schema (draft-07) for the JSON object the action returns, usually `jsonencode({...})` or `file(...)`. Must be a JSON object. Setting, changing or removing it updates the Task in place. See [Returning a result](#returning-a-result).
 - `cloud_action` — whether the action mutates cloud infrastructure. Sets the `cloud_action` label, which decides whether Facets requires `RUN_CLOUD_ACTION` rather than `RUN_ACTION`. **Set it `true` for anything changing state outside the cluster**; the default of `false` grants the weaker permission.
 - `namespace` — defaults to `tekton-pipelines`. Changing it forces replacement.
 - `labels` — extra labels, merged with the generated ones, which win on conflict. Keys and values are sanitized to what Kubernetes accepts; see [Label sanitization](#label-sanitization). `facets.cloud/release-type` is reserved for [`facets_scale_actions`](scale_actions.md) and rejected at plan time.
@@ -253,6 +250,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 - `id` — `<namespace>/<task_name>`.
 - `task_name` — Task name, chosen when the action is created and never changed afterwards. See [Task naming](#task-naming).
 - `credentials_secret` — name of the Secret the provider maintains for this action, `facets-action-creds-<task_name>`. The name only; never the values.
+- `result_contract` — the result plumbing the Task carries: `v1`, or `""` for a Task rendered by 1.4 or earlier. Always planned as `v1`, so such a Task gets one in-place update. See [Returning a result](#returning-a-result).
 
 ## Label sanitization
 
@@ -273,7 +271,7 @@ terraform import facets_actions.example <task-name>
 terraform import facets_actions.example tekton-pipelines/<task-name>
 ```
 
-Import is partial; `result_schema` is read back from the Task, in its normalized form. `name` is imported from the `facets.cloud/action-name` annotation, which every `facets_actions` Task carries once it has been created or updated by this version; a Task last rendered by an earlier version may lack it, and then `name` is left to be supplied. It is deliberately never reconstructed from the `display_name` label: that label is sanitized for Kubernetes and cannot round-trip a name containing a space or any other rejected character, and importing a silently wrong value is worse than leaving it to be supplied. Importing an action whose schema is configured with `file()` (or any non-compact JSON) shows a one-time in-place update of `result_schema` on the first plan; it changes nothing on the Task.
+Import is partial; `title` and `result_contract` are read back from the Task. `name` is imported from the `facets.cloud/action-name` annotation, which every `facets_actions` Task carries once it has been created or updated by this version; a Task last rendered by an earlier version may lack it, and then `name` is left to be supplied. It is deliberately never reconstructed from the `display_name` label: that label is sanitized for Kubernetes and cannot round-trip a name containing a space or any other rejected character, and importing a silently wrong value is worse than leaving it to be supplied.
 
 ## Notes
 

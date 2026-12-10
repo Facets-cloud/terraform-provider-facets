@@ -36,8 +36,9 @@ const lifecycleNS = "tekton-pipelines"
 // unknown.
 type actionArgs struct {
 	name, resourceName, env, kind string
-	resultSchema                  interface{}
+	title                         interface{}
 	taskName, id, credsSecret     interface{}
+	resultContract                interface{}
 	computedNull                  bool // config: computed-only and defaulted attributes null
 }
 
@@ -50,11 +51,13 @@ func (a actionArgs) withTask(taskName string) actionArgs {
 	a.taskName = taskName
 	a.id = lifecycleNS + "/" + taskName
 	a.credsSecret = credentialsSecretName(taskName)
+	a.resultContract = tekton.ResultContractVersion
 	return a
 }
 
 func (a actionArgs) unknownComputed() actionArgs {
 	a.taskName, a.id, a.credsSecret = tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue
+	a.resultContract = tekton.ResultContractVersion // what the plan modifier plans
 	return a
 }
 
@@ -70,15 +73,16 @@ func actionRaw(ctx context.Context, s schema.Schema, a actionArgs) tftypes.Value
 		"facets_resource": tftypes.NewValue(resType, map[string]tftypes.Value{
 			"kind": tftypes.NewValue(tftypes.String, a.kind),
 		}),
-		"namespace":     tftypes.NewValue(tftypes.String, lifecycleNS),
-		"result_schema": tftypes.NewValue(tftypes.String, a.resultSchema),
-		"steps":         stepsRaw(ctx, s, stepRaw(ctx, s, "run", nil)),
+		"namespace": tftypes.NewValue(tftypes.String, lifecycleNS),
+		"title":     tftypes.NewValue(tftypes.String, a.title),
+		"steps":     stepsRaw(ctx, s, stepRaw(ctx, s, "run", nil)),
 	}
 	if !a.computedNull {
 		vals["cloud_action"] = tftypes.NewValue(tftypes.Bool, false)
 		vals["task_name"] = tftypes.NewValue(tftypes.String, a.taskName)
 		vals["id"] = tftypes.NewValue(tftypes.String, a.id)
 		vals["credentials_secret"] = tftypes.NewValue(tftypes.String, a.credsSecret)
+		vals["result_contract"] = tftypes.NewValue(tftypes.String, a.resultContract)
 	}
 	return rawFromSchema(ctx, s, vals)
 }
@@ -169,6 +173,30 @@ func renderedTask(ctx context.Context, t *testing.T, a actionArgs, taskName stri
 	return task
 }
 
+// stripPlumbing makes task look as provider 1.4 or earlier rendered it: no
+// annotations, no spec.results, no FACETS_RESULT_FILE.
+func stripPlumbing(task *unstructured.Unstructured) {
+	task.SetAnnotations(nil)
+	unstructured.RemoveNestedField(task.Object, "spec", "results")
+	steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+	for _, st := range steps {
+		m := st.(map[string]interface{})
+		env, _ := m["env"].([]interface{})
+		kept := []interface{}{}
+		for _, e := range env {
+			if e.(map[string]interface{})["name"] != tekton.ResultFileEnvVar {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m, "env")
+		} else {
+			m["env"] = kept
+		}
+	}
+	_ = unstructured.SetNestedSlice(task.Object, steps, "spec", "steps")
+}
+
 func legacyTaskName(a actionArgs) string {
 	return tekton.GenerateNames(a.resourceName, a.env, a.name).TaskName
 }
@@ -195,15 +223,14 @@ func TestFacetsActionsCreate_NewFormulaAndAnnotation(t *testing.T) {
 		t.Error("credentials Secret not created")
 	}
 
-	// The raw name is annotated without result_schema, and is not mistaken for
-	// a result contract.
+	// The raw name is annotated and the result plumbing is on every Task.
 	task := getLifecycleTask(ctx, t, c, want)
 	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
 		t.Errorf("action-name annotation = %q, want %q", got, testActionName)
 	}
-	assertNoContract(t, task)
-	if !m.ResultSchema.IsNull() {
-		t.Errorf("result_schema = %v, want null", m.ResultSchema)
+	assertPlumbing(t, task)
+	if m.ResultContract.ValueString() != tekton.ResultContractVersion {
+		t.Errorf("result_contract = %v", m.ResultContract)
 	}
 }
 
@@ -324,12 +351,12 @@ func TestFacetsActionsUpdate_OldFormulaTaskNameIsKept(t *testing.T) {
 	a := baseArgs()
 	old := legacyTaskName(a)
 	existing := renderedTask(ctx, t, a, old)
-	existing.SetAnnotations(nil) // rendered before every Task carried one
+	stripPlumbing(existing) // rendered by provider 1.4 or earlier
 	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, existing)
 
 	prior := a.withTask(old)
-	planned := prior
-	planned.resultSchema = `{"type":"object"}`
+	prior.resultContract = "" // what Read records for that Task
+	planned := a.withTask(old)
 	m := doUpdate(ctx, t, r, prior, planned)
 
 	if m.TaskName.ValueString() != old || m.CredentialsSecret.ValueString() != credentialsSecretName(old) ||
@@ -343,7 +370,10 @@ func TestFacetsActionsUpdate_OldFormulaTaskNameIsKept(t *testing.T) {
 	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
 		t.Errorf("action-name annotation = %q after update", got)
 	}
-	assertContract(t, task, testActionName, `{"type":"object"}`)
+	assertPlumbing(t, task)
+	if m.ResultContract.ValueString() != tekton.ResultContractVersion {
+		t.Errorf("result_contract = %v", m.ResultContract)
+	}
 	if !secretExists(ctx, t, c, credentialsSecretName(old)) {
 		t.Error("Secret not written under the existing name")
 	}
@@ -358,6 +388,7 @@ func TestFacetsActionsUpdate_IdentityChangesKeepTheTask(t *testing.T) {
 		"kind":          func(a *actionArgs) { a.kind = "mysql" },
 		"resource name": func(a *actionArgs) { a.resourceName = "primary" },
 		"environment":   func(a *actionArgs) { a.env = "staging" },
+		"to new style":  func(a *actionArgs) { a.name, a.title = "get_db_status", testActionName },
 	}
 	for what, change := range changes {
 		t.Run(what, func(t *testing.T) {
@@ -404,9 +435,8 @@ func TestFacetsActionsUpdate_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T)
 	old := legacyTaskName(a)
 	r, c := actionsWithFake(nil, renderedTask(ctx, t, a, old))
 
-	prior := a // task_name, id, credentials_secret null
+	prior := a // task_name, id, credentials_secret, result_contract null
 	planned := a.unknownComputed()
-	planned.resultSchema = `{"type":"object"}`
 	m := doUpdate(ctx, t, r, prior, planned)
 
 	if m.TaskName.ValueString() != old {
@@ -419,11 +449,10 @@ func TestFacetsActionsUpdate_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T)
 
 // --- Read / import ----------------------------------------------------------
 
-// The action-name annotation on its own is not a result contract:
-// result_schema stays null, and import still recovers the name losslessly.
-func TestFacetsActionsReadAndImport_AnnotationWithoutResultSchema(t *testing.T) {
+// Read and import record the result contract the Task carries.
+func TestFacetsActionsReadAndImport_RecordContract(t *testing.T) {
 	ctx := context.Background()
-	r, _ := actionsWithFake(nil)
+	r, c := actionsWithFake(nil)
 	a := baseArgs()
 	created, diags := doCreate(ctx, t, r, a)
 	if diags.HasError() {
@@ -432,13 +461,22 @@ func TestFacetsActionsReadAndImport_AnnotationWithoutResultSchema(t *testing.T) 
 	taskName := created.TaskName.ValueString()
 	s := contractSchema(ctx, t, r)
 
-	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, a.withTask(taskName))}}
-	r.Read(ctx, resource.ReadRequest{State: readResp.State}, readResp)
-	if readResp.Diagnostics.HasError() {
-		t.Fatalf("Read: %v", readResp.Diagnostics)
+	read := func(state actionArgs) tfsdk.State {
+		t.Helper()
+		resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, state)}}
+		r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Read: %v", resp.Diagnostics)
+		}
+		return resp.State
 	}
-	if rs := getString(ctx, t, readResp.State, "result_schema"); !rs.IsNull() {
-		t.Errorf("result_schema after Read = %v, want null", rs)
+
+	// State from provider 1.4 or earlier has no result_contract: Read records
+	// the Task's.
+	prior := a.withTask(taskName)
+	prior.resultContract = nil
+	if got := getString(ctx, t, read(prior), "result_contract"); got.ValueString() != tekton.ResultContractVersion {
+		t.Errorf("result_contract after Read = %v", got)
 	}
 
 	importResp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
@@ -449,8 +487,58 @@ func TestFacetsActionsReadAndImport_AnnotationWithoutResultSchema(t *testing.T) 
 	if got := getString(ctx, t, importResp.State, "name"); got.ValueString() != testActionName {
 		t.Errorf("imported name = %v, want %q", got, testActionName)
 	}
-	if got := getString(ctx, t, importResp.State, "result_schema"); !got.IsNull() {
-		t.Errorf("imported result_schema = %v, want null", got)
+	if got := getString(ctx, t, importResp.State, "result_contract"); got.ValueString() != tekton.ResultContractVersion {
+		t.Errorf("imported result_contract = %v", got)
+	}
+
+	// The same Task as provider 1.4 rendered it: Read records "", which plans
+	// the in-place update that adds the plumbing.
+	task := getLifecycleTask(ctx, t, c, taskName)
+	stripPlumbing(task)
+	if _, err := c.Resource(testfake.TaskGVR).Namespace(lifecycleNS).Update(ctx, task, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getString(ctx, t, read(a.withTask(taskName)), "result_contract"); got.ValueString() != "" {
+		t.Errorf("result_contract for a legacy Task = %v, want \"\"", got)
+	}
+}
+
+// A title removed out of band shows as drift; an action without a title has
+// nothing to compare.
+func TestFacetsActionsRead_TitleDrift(t *testing.T) {
+	ctx := context.Background()
+	r, c := actionsWithFake(nil)
+	a := baseArgs()
+	a.name, a.title = "get_db_status", "Get DB status"
+	created, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	taskName := created.TaskName.ValueString()
+	if got := getLifecycleTask(ctx, t, c, taskName).GetAnnotations()[tekton.ActionTitleAnnotation]; got != "Get DB status" {
+		t.Fatalf("title annotation = %q", got)
+	}
+	s := contractSchema(ctx, t, r)
+	read := func() tfsdk.State {
+		t.Helper()
+		resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, a.withTask(taskName))}}
+		r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Read: %v", resp.Diagnostics)
+		}
+		return resp.State
+	}
+	if got := getString(ctx, t, read(), "title"); got.ValueString() != "Get DB status" {
+		t.Errorf("title after Read = %v", got)
+	}
+
+	task := getLifecycleTask(ctx, t, c, taskName)
+	task.SetAnnotations(map[string]string{tekton.ActionNameAnnotation: "get_db_status"})
+	if _, err := c.Resource(testfake.TaskGVR).Namespace(lifecycleNS).Update(ctx, task, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getString(ctx, t, read(), "title"); !got.IsNull() {
+		t.Errorf("title after removal = %v, want null (drift)", got)
 	}
 }
 
@@ -480,6 +568,27 @@ func TestFacetsActionsRead_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T) {
 // proposed stands in for Terraform core's proposed new state: configuration,
 // with computed values carried over from prior state.
 func planAction(ctx context.Context, t *testing.T, prior, proposed actionArgs) (planned tftypes.Value, requiresReplace []*tftypes.AttributePath) {
+	t.Helper()
+	planned, requiresReplace, _ = planActionFull(ctx, t, prior, proposed)
+	return planned, requiresReplace
+}
+
+func planActionDiags(ctx context.Context, t *testing.T, prior, proposed actionArgs) []*tfprotov6.Diagnostic {
+	t.Helper()
+	_, _, d := planActionFull(ctx, t, prior, proposed)
+	return d
+}
+
+func hasWarning(diags []*tfprotov6.Diagnostic, want string) bool {
+	for _, d := range diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning && strings.Contains(d.Summary+" "+d.Detail, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func planActionFull(ctx context.Context, t *testing.T, prior, proposed actionArgs) (planned tftypes.Value, requiresReplace []*tftypes.AttributePath, diags []*tfprotov6.Diagnostic) {
 	t.Helper()
 	server := providerserver.NewProtocol6(New("test")())()
 	s := contractSchema(ctx, t, NewFacetsActionsResource())
@@ -516,7 +625,7 @@ func planAction(ctx context.Context, t *testing.T, prior, proposed actionArgs) (
 	if err != nil {
 		t.Fatalf("decoding plan: %v", err)
 	}
-	return planned, resp.RequiresReplace
+	return planned, resp.RequiresReplace, resp.Diagnostics
 }
 
 func plannedString(t *testing.T, v tftypes.Value, attr string) tftypes.Value {
@@ -529,20 +638,55 @@ func plannedString(t *testing.T, v tftypes.Value, attr string) tftypes.Value {
 }
 
 // After upgrading the provider, an existing action -- Task named by the
-// original formula -- plans with no diff at all.
-func TestFacetsActionsPlan_UpgradeIsNoOp(t *testing.T) {
+// original formula -- plans exactly one change: result_contract, in place,
+// which adds the result plumbing. Once the Task carries it there is no diff.
+func TestFacetsActionsPlan_UpgradeIsOneInPlaceUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := contractSchema(ctx, t, NewFacetsActionsResource())
+	a := baseArgs()
+	current := a.withTask(legacyTaskName(a))
+
+	for name, before := range map[string]interface{}{"state from <= 1.4 (null)": nil, "Task without plumbing": ""} {
+		t.Run(name, func(t *testing.T) {
+			state := current
+			state.resultContract = before
+			planned, replace := planAction(ctx, t, state, state)
+			if len(replace) != 0 {
+				t.Errorf("upgrade requires replacement: %v", replace)
+			}
+			if want := actionRaw(ctx, s, current); !planned.Equal(want) {
+				diffs, _ := planned.Diff(want)
+				t.Errorf("planned != state with result_contract %q: %v", tekton.ResultContractVersion, diffs)
+			}
+		})
+	}
+
+	planned, replace := planAction(ctx, t, current, current)
+	if want := actionRaw(ctx, s, current); !planned.Equal(want) || len(replace) != 0 {
+		diffs, _ := planned.Diff(want)
+		t.Errorf("a Task with the plumbing produced a diff: %v %v", diffs, replace)
+	}
+}
+
+// An action without a title is warned, on create and on rename, never
+// errored: modules written before title existed keep working.
+func TestFacetsActionsPlan_OldStyleWarning(t *testing.T) {
 	ctx := context.Background()
 	a := baseArgs()
 	state := a.withTask(legacyTaskName(a))
 
-	planned, replace := planAction(ctx, t, state, state)
-	s := contractSchema(ctx, t, NewFacetsActionsResource())
-	if want := actionRaw(ctx, s, state); !planned.Equal(want) {
-		diffs, _ := planned.Diff(want)
-		t.Errorf("upgrade produced a diff: %v", diffs)
+	renamed := state
+	renamed.name = "Restart DB"
+	if d := planActionDiags(ctx, t, state, renamed); !hasWarning(d, "has no title") {
+		t.Errorf("rename without title: no warning in %v", d)
 	}
-	if len(replace) != 0 {
-		t.Errorf("upgrade requires replacement: %v", replace)
+	if d := planActionDiags(ctx, t, state, state); hasWarning(d, "has no title") {
+		t.Errorf("unchanged old-style action warned on every plan: %v", d)
+	}
+	newStyle := state
+	newStyle.name, newStyle.title = "restart_db", "Restart DB"
+	if d := planActionDiags(ctx, t, state, newStyle); hasWarning(d, "has no title") {
+		t.Errorf("new-style action warned: %v", d)
 	}
 }
 
@@ -555,7 +699,7 @@ func TestFacetsActionsPlan_IdentityChangesAreInPlace(t *testing.T) {
 		"kind":          func(a *actionArgs) { a.kind = "mysql" },
 		"resource name": func(a *actionArgs) { a.resourceName = "primary" },
 		"environment":   func(a *actionArgs) { a.env = "staging" },
-		"result_schema": func(a *actionArgs) { a.resultSchema = `{"type":"object"}` },
+		"title":         func(a *actionArgs) { a.name, a.title = "get_db_status", testActionName },
 	}
 	for what, change := range changes {
 		t.Run(what, func(t *testing.T) {
@@ -626,6 +770,7 @@ func TestFacetsActionsSchema_PlanModifiers(t *testing.T) {
 		"id":                 "state",
 		"task_name":          "state",
 		"credentials_secret": "state",
+		"result_contract":    "contract",
 	}
 	for name, a := range s.Attributes {
 		var mods []string
