@@ -985,7 +985,12 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		}
 	}
 
+	// Tekton shows the description; without one, the title reads better than
+	// a snake_case name.
 	description := plan.Name.ValueString()
+	if t := plan.Title.ValueString(); t != "" {
+		description = t
+	}
 	if !plan.Description.IsNull() && plan.Description.ValueString() != "" {
 		description = plan.Description.ValueString()
 	}
