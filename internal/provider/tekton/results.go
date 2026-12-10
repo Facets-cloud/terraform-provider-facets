@@ -97,21 +97,59 @@ func CheckReservedEnv(stepName string, envNames []string) error {
 	return nil
 }
 
+// legacyResultSchemaAnnotation was written by the pre-release result_schema
+// build. A Task that still has it is rewritten once, which drops it.
+const legacyResultSchemaAnnotation = "facets.cloud/result-schema"
+
 // ResultContractOf reports the result contract a rendered Task carries:
-// ResultContractVersion when it has the facets_result result and the
-// action-name annotation, "" otherwise. A Task rendered by provider 1.4 or
-// earlier has neither.
+// ResultContractVersion when it has the action-name annotation, the
+// facets_result result and FACETS_RESULT_FILE on every non-ref step, and no
+// legacy result-schema annotation; "" otherwise, so the next plan shows one
+// in-place update that restores it. A Task rendered by provider 1.4 or earlier
+// has none of it.
 func ResultContractOf(task *unstructured.Unstructured) string {
-	if _, ok := task.GetAnnotations()[ActionNameAnnotation]; !ok {
+	annotations := task.GetAnnotations()
+	if _, ok := annotations[ActionNameAnnotation]; !ok {
+		return ""
+	}
+	if _, ok := annotations[legacyResultSchemaAnnotation]; ok {
 		return ""
 	}
 	results, _, _ := unstructured.NestedSlice(task.Object, "spec", "results")
+	hasResult := false
 	for _, r := range results {
 		if m, ok := r.(map[string]interface{}); ok && m["name"] == ResultName {
-			return ResultContractVersion
+			hasResult = true
 		}
 	}
-	return ""
+	if !hasResult {
+		return ""
+	}
+	steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+	for _, s := range steps {
+		step, ok := s.(map[string]interface{})
+		if !ok {
+			return ""
+		}
+		if _, isRef := step["ref"]; isRef {
+			continue
+		}
+		if !stepHasEnv(step, ResultFileEnvVar, ResultFileEnvValue) {
+			return ""
+		}
+	}
+	return ResultContractVersion
+}
+
+// stepHasEnv reports whether a step sets name=value in its env list.
+func stepHasEnv(step map[string]interface{}, name, value string) bool {
+	env, _ := step["env"].([]interface{})
+	for _, e := range env {
+		if m, ok := e.(map[string]interface{}); ok && m["name"] == name && m["value"] == value {
+			return true
+		}
+	}
+	return false
 }
 
 // ActionNameFromTask returns the facets.cloud/action-name annotation: the

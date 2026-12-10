@@ -821,9 +821,14 @@ func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.Im
 		ResultContract: types.StringValue(tekton.ResultContractOf(task)),
 	}
 
-	imported, mustSupply := "namespace, task_name, facets_resource_name, cloud_action and title", "name, "
+	fields := "namespace, task_name, facets_resource_name, cloud_action"
+	mustSupply := "name, "
 	if !state.Name.IsNull() {
-		imported, mustSupply = "name, namespace, task_name, facets_resource_name, cloud_action and title", ""
+		fields, mustSupply = "name, "+fields, ""
+	}
+	imported := fields
+	if !state.Title.IsNull() {
+		imported += " and title"
 	}
 	resp.Diagnostics.AddWarning("Partial import",
 		"Imported "+imported+". You must supply "+mustSupply+

@@ -102,12 +102,32 @@ func TestResultContractOf(t *testing.T) {
 	if got := ResultContractOf(contractTask(nil, ResultSpec())); got != "" {
 		t.Errorf("result without annotation = %q", got)
 	}
-	// A Task left by the v1 result_schema build has both parts plus a schema
-	// annotation: it carries the contract; the schema annotation is dropped on
-	// its next write.
-	v1 := contractTask(map[string]interface{}{ActionNameAnnotation: "a", "facets.cloud/result-schema": "{}"}, ResultSpec())
-	if got := ResultContractOf(v1); got != ResultContractVersion {
+	// A Task left by the pre-release result_schema build still has the schema
+	// annotation: it reads as no contract, so one update drops it.
+	v1 := contractTask(map[string]interface{}{ActionNameAnnotation: "a", legacyResultSchemaAnnotation: "{}"}, ResultSpec())
+	if got := ResultContractOf(v1); got != "" {
 		t.Errorf("v1 Task = %q", got)
+	}
+}
+
+func TestResultContractOf_StepEnv(t *testing.T) {
+	withEnv := map[string]interface{}{"name": "run", "env": []interface{}{
+		map[string]interface{}{"name": "A", "value": "1"},
+		map[string]interface{}{"name": ResultFileEnvVar, "value": ResultFileEnvValue},
+	}}
+	ref := map[string]interface{}{"name": "login", "ref": map[string]interface{}{"name": "x"}}
+	noEnv := map[string]interface{}{"name": "other", "env": []interface{}{map[string]interface{}{"name": "A", "value": "1"}}}
+
+	task := func(steps ...interface{}) *unstructured.Unstructured {
+		t := contractTask(ActionAnnotations("a", ""), ResultSpec())
+		_ = unstructured.SetNestedSlice(t.Object, steps, "spec", "steps")
+		return t
+	}
+	if got := ResultContractOf(task(ref, withEnv)); got != ResultContractVersion {
+		t.Errorf("ref + env step = %q, want v1 (ref steps carry no env)", got)
+	}
+	if got := ResultContractOf(task(withEnv, noEnv)); got != "" {
+		t.Errorf("a step missing %s = %q, want \"\"", ResultFileEnvVar, got)
 	}
 }
 
