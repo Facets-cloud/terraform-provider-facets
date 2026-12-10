@@ -171,59 +171,13 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 			},
 			"labels": schema.MapAttribute{
 				Description: "Extra labels for the Task. Merged with the generated ones, which win on " +
-					"conflict. Keys and values are sanitized to what Kubernetes accepts.",
+					"conflict. Keys and values are sanitized to what Kubernetes accepts. `" +
+					tekton.ReleaseTypeLabel + "` is reserved for facets_scale_actions.",
 				Optional:    true,
 				ElementType: types.StringType,
+				Validators:  []validator.Map{noReservedLabels{}},
 			},
-			"steps": schema.ListNestedAttribute{
-				Description: "Steps to run, in order",
-				Required:    true,
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"name": schema.StringAttribute{
-							Description: "Step name",
-							Required:    true,
-							Validators: []validator.String{
-								stringvalidator.LengthAtLeast(1),
-								stringvalidator.LengthAtMost(253),
-							},
-						},
-						"image": schema.StringAttribute{
-							Description: "Container image. Must already contain whatever CLI the script " +
-								"uses -- there is no shared base image.",
-							Required: true,
-						},
-						"script": schema.StringAttribute{
-							Description: "Script to run. Credentials arrive as environment variables, so " +
-								"a cloud login is just the usual command for that cloud.",
-							Required: true,
-						},
-						"env": schema.MapAttribute{
-							Description: "Non-sensitive environment variables as name => value, emitted in " +
-								"sorted key order. These appear verbatim in the Task, so never put a " +
-								"credential here -- credentials come from the environment automatically.",
-							Optional:    true,
-							ElementType: types.StringType,
-						},
-						"resources": schema.SingleNestedAttribute{
-							Description: "Compute requests and limits",
-							Optional:    true,
-							Attributes: map[string]schema.Attribute{
-								"requests": schema.MapAttribute{
-									Description: "Minimum compute resources (cpu, memory)",
-									Optional:    true,
-									ElementType: types.StringType,
-								},
-								"limits": schema.MapAttribute{
-									Description: "Maximum compute resources (cpu, memory)",
-									Optional:    true,
-									ElementType: types.StringType,
-								},
-							},
-						},
-					},
-				},
-			},
+			"steps": actionStepsAttribute(),
 			"params": schema.ListNestedAttribute{
 				Description: "Parameters the action accepts when triggered",
 				Optional:    true,
@@ -277,6 +231,60 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 	}
 }
 
+// actionStepsAttribute is the `steps` schema shared by facets_actions and both
+// blocks of facets_scale_actions, so a step means the same thing in each.
+func actionStepsAttribute() schema.ListNestedAttribute {
+	return schema.ListNestedAttribute{
+		Description: "Steps to run, in order",
+		Required:    true,
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"name": schema.StringAttribute{
+					Description: "Step name",
+					Required:    true,
+					Validators: []validator.String{
+						stringvalidator.LengthAtLeast(1),
+						stringvalidator.LengthAtMost(253),
+					},
+				},
+				"image": schema.StringAttribute{
+					Description: "Container image. Must already contain whatever CLI the script " +
+						"uses -- there is no shared base image.",
+					Required: true,
+				},
+				"script": schema.StringAttribute{
+					Description: "Script to run. Credentials arrive as environment variables, so " +
+						"a cloud login is just the usual command for that cloud.",
+					Required: true,
+				},
+				"env": schema.MapAttribute{
+					Description: "Non-sensitive environment variables as name => value, emitted in " +
+						"sorted key order. These appear verbatim in the Task, so never put a " +
+						"credential here -- credentials come from the environment automatically.",
+					Optional:    true,
+					ElementType: types.StringType,
+				},
+				"resources": schema.SingleNestedAttribute{
+					Description: "Compute requests and limits",
+					Optional:    true,
+					Attributes: map[string]schema.Attribute{
+						"requests": schema.MapAttribute{
+							Description: "Minimum compute resources (cpu, memory)",
+							Optional:    true,
+							ElementType: types.StringType,
+						},
+						"limits": schema.MapAttribute{
+							Description: "Maximum compute resources (cpu, memory)",
+							Optional:    true,
+							ElementType: types.StringType,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func (r *FacetsActionsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	// Nothing to configure: this resource takes no provider credentials, which is
 	// the point of it. Clients are built lazily per operation so `terraform
@@ -295,14 +303,23 @@ func (r *FacetsActionsResource) client() (dynamic.Interface, *tekton.ResourceOpe
 	return c, tekton.NewResourceOperations(c), nil
 }
 
-// creds resolves the credentials to store, preferring those declared on the
-// resource over the provider's environment. A module that wires its cloud_account
-// input in knows exactly which account the action should act as; the environment
-// is the fallback for runners configured centrally.
+// creds resolves the credentials to store for this action.
 func (r *FacetsActionsResource) creds(ctx context.Context, m *FacetsActionsResourceModel) (map[string]string, error) {
-	if m != nil && !m.Credentials.IsNull() && !m.Credentials.IsUnknown() {
+	declared := types.MapNull(types.StringType)
+	if m != nil {
+		declared = m.Credentials
+	}
+	return resolveCredentials(ctx, declared, r.credsFromEnv)
+}
+
+// resolveCredentials prefers credentials declared on the resource over the
+// provider's environment. A module that wires its cloud_account input in knows
+// exactly which account the action should act as; the environment is the
+// fallback for runners configured centrally.
+func resolveCredentials(ctx context.Context, declared types.Map, fromEnv func() (map[string]string, error)) (map[string]string, error) {
+	if !declared.IsNull() && !declared.IsUnknown() {
 		out := map[string]string{}
-		if diags := m.Credentials.ElementsAs(ctx, &out, false); diags.HasError() {
+		if diags := declared.ElementsAs(ctx, &out, false); diags.HasError() {
 			return nil, fmt.Errorf("reading credentials: %v", diags.Errors())
 		}
 		if err := credentials.ValidateNames(out); err != nil {
@@ -310,8 +327,8 @@ func (r *FacetsActionsResource) creds(ctx context.Context, m *FacetsActionsResou
 		}
 		return out, nil
 	}
-	if r.credsFromEnv != nil {
-		return r.credsFromEnv()
+	if fromEnv != nil {
+		return fromEnv()
 	}
 	return credentials.FromEnv()
 }
@@ -571,14 +588,19 @@ func (r *FacetsActionsResource) reconcileCredentials(
 		diags.AddError("Invalid action credentials", err.Error())
 		return diags
 	}
+	return writeCredentialsSecret(ctx, ops, namespaceOrDefault(m.Namespace), m.CredentialsSecret.ValueString(), creds, soft)
+}
+
+// writeCredentialsSecret reconciles the Secret, failing softly on the Read path.
+func writeCredentialsSecret(
+	ctx context.Context, ops *tekton.ResourceOperations, ns, secret string, creds map[string]string, soft bool,
+) diag.Diagnostics {
+	var diags diag.Diagnostics
 	if len(creds) == 0 {
 		// Legitimate: an action driving only the cluster needs no cloud
 		// credentials, and the pod's service account already covers it.
 		return diags
 	}
-
-	ns := namespaceOrDefault(m.Namespace)
-	secret := m.CredentialsSecret.ValueString()
 	if secret == "" {
 		return diags
 	}
