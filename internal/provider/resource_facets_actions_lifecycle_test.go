@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -302,6 +303,87 @@ func TestFacetsActionsCreate_AdoptsItsOwnTask(t *testing.T) {
 			}
 			if steps, _, _ := unstructured.NestedSlice(getLifecycleTask(ctx, t, c, base).Object, "spec", "steps"); len(steps) != 1 {
 				t.Errorf("adopted Task not re-rendered: %d steps", len(steps))
+			}
+		})
+	}
+}
+
+// A 1.4 action that dropped out of state (terraform state rm, a state reset)
+// still has its Task under the original name formula. Create adopts it, as an
+// upgrade with state keeps using it, instead of leaving it as a second, stale
+// copy of the action next to a new one.
+func TestFacetsActionsCreate_AdoptsLegacyTaskOfLostState(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	legacy := legacyTaskName(a)
+	old := renderedTask(ctx, t, a, legacy)
+	stripPlumbing(old)
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, old)
+
+	m, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	if m.TaskName.ValueString() != legacy {
+		t.Fatalf("task_name = %v, want the legacy %q", m.TaskName, legacy)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != legacy {
+		t.Errorf("want only the adopted legacy Task, got %v", names)
+	}
+	assertPlumbing(t, getLifecycleTask(ctx, t, c, legacy))
+	if m.CredentialsSecret.ValueString() != credentialsSecretName(legacy) || !secretExists(ctx, t, c, credentialsSecretName(legacy)) {
+		t.Errorf("credentials Secret does not follow the adopted name: %v", m.CredentialsSecret)
+	}
+}
+
+// A Task under the legacy name that is not this action's facets_actions Task
+// is never adopted: it may be destroyed by the same apply (a module moving off
+// a deprecated resource) or belong to another action. Create takes the new name
+// and leaves it untouched.
+func TestFacetsActionsCreate_LeavesOtherLegacyTasksAlone(t *testing.T) {
+	cases := map[string]func(task *unstructured.Unstructured, a *actionArgs){
+		"deprecated resource (setup-credentials ref step)": func(task *unstructured.Unstructured, _ *actionArgs) {
+			steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+			ref := map[string]interface{}{"name": "setup-credentials", "ref": map[string]interface{}{"name": "setup-credentials-x"}}
+			_ = unstructured.SetNestedSlice(task.Object, append([]interface{}{ref}, steps...), "spec", "steps")
+		},
+		"scale action (release-type label)": func(task *unstructured.Unstructured, _ *actionArgs) {
+			labels := task.GetLabels()
+			labels[tekton.ReleaseTypeLabel] = "SCALE_DOWN"
+			task.SetLabels(labels)
+		},
+		"another action": func(_ *unstructured.Unstructured, a *actionArgs) {
+			a.kind = "redis"
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			a := baseArgs()
+			legacy := legacyTaskName(a)
+			owner := a
+			task := renderedTask(ctx, t, owner, legacy)
+			mutate(task, &owner)
+			if owner.kind != a.kind {
+				task = renderedTask(ctx, t, owner, legacy)
+			}
+			stripPlumbing(task)
+			before := task.DeepCopy()
+			r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, task)
+
+			m, diags := doCreate(ctx, t, r, a)
+			if diags.HasError() {
+				t.Fatalf("Create: %v", diags)
+			}
+			want := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
+			if m.TaskName.ValueString() != want {
+				t.Errorf("task_name = %v, want the new-formula %q", m.TaskName, want)
+			}
+			after := getLifecycleTask(ctx, t, c, legacy)
+			gotSpec, _, _ := unstructured.NestedMap(after.Object, "spec")
+			wantSpec, _, _ := unstructured.NestedMap(before.Object, "spec")
+			if !equality.Semantic.DeepEqual(gotSpec, wantSpec) {
+				t.Errorf("legacy Task was modified:\n got %v\nwant %v", gotSpec, wantSpec)
 			}
 		})
 	}

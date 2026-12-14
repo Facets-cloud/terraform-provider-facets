@@ -103,3 +103,32 @@ func ActionTaskOwnedBy(task *unstructured.Unstructured, resourceKind, resourceNa
 	}
 	return labels["display_name"] == SanitizeLabelValue(actionName)
 }
+
+// IsFacetsActionsTask reports whether task has the shape only facets_actions
+// renders, as opposed to the other resources that name their Tasks with
+// GenerateNames and write the same generated labels:
+//
+//   - facets_tekton_action_kubernetes and facets_tekton_action_aws inject
+//     credentials through a setup-credentials StepAction, so their Tasks carry a
+//     step with a ref; facets_actions never renders one (credentials arrive by
+//     envFrom).
+//   - facets_scale_actions Tasks carry ReleaseTypeLabel, which facets_actions
+//     never sets.
+//
+// Used before adopting a Task found under the original name formula, so that
+// facets_actions never takes over, and later loses to a destroy in the same
+// apply, a Task another resource type owns.
+func IsFacetsActionsTask(task *unstructured.Unstructured) bool {
+	if _, ok := task.GetLabels()[ReleaseTypeLabel]; ok {
+		return false
+	}
+	steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+	for _, st := range steps {
+		if m, ok := st.(map[string]interface{}); ok {
+			if _, hasRef := m["ref"]; hasRef {
+				return false
+			}
+		}
+	}
+	return true
+}

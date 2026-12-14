@@ -125,6 +125,34 @@ const (
 	ClaimTaken
 )
 
+// AdoptExisting updates obj in place when an object of its name already exists
+// and owns accepts it. It never creates: false with no error means there was
+// nothing to adopt, either because no object holds the name or because owns
+// rejected the one that does (which is left untouched).
+func (r *ResourceOperations) AdoptExisting(
+	ctx context.Context, obj *unstructured.Unstructured, gvr k8sschema.GroupVersionResource,
+	owns func(existing *unstructured.Unstructured) bool,
+) (bool, error) {
+	namespace, name := obj.GetNamespace(), obj.GetName()
+	client := r.client.Resource(gvr).Namespace(namespace)
+
+	current, err := client.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("could not read existing %s %s/%s: %w", gvr.Resource, namespace, name, err)
+	}
+	if !owns(current) {
+		return false, nil
+	}
+	obj.SetResourceVersion(current.GetResourceVersion())
+	if _, err := client.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+		return false, fmt.Errorf("could not adopt existing %s %s/%s: %w", gvr.Resource, namespace, name, err)
+	}
+	return true, nil
+}
+
 // CreateOrAdopt creates obj, and on AlreadyExists decides with owns whether the
 // existing object is the caller's own -- left behind by an earlier apply whose
 // state was never saved, say. Its own is updated in place (ClaimAdopted), so

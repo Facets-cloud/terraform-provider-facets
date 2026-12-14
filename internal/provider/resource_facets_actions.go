@@ -570,7 +570,16 @@ func (r *FacetsActionsResource) Create(ctx context.Context, req resource.CreateR
 // claimTask creates the action's Task under a name no other action holds, and
 // records that name on the model.
 //
-// The first candidate is a hash of the action's identity
+// A Task provider 1.4 or earlier created for this action, under the original
+// name formula (tekton.GenerateNames), is adopted first. With state, an
+// upgraded action keeps that name (see existingTaskName); without it -- after
+// terraform state rm or a state reset -- nothing else would find the Task, and
+// Create would leave it behind as a second, stale copy of the action that the
+// control plane lists next to the new one. Only a facets_actions Task of this
+// action's identity qualifies (tekton.IsFacetsActionsTask), never one a
+// deprecated or scale-action resource holds under the same name.
+//
+// Otherwise the first candidate is a hash of the action's identity
 // (tekton.GenerateActionTaskName). A Task already under that name is adopted
 // if it is this action's own -- left by an apply whose state was never saved --
 // which keeps apply retries safe. If it belongs to a different action the next
@@ -590,6 +599,22 @@ func (r *FacetsActionsResource) claimTask(
 
 	owns := func(existing *unstructured.Unstructured) bool {
 		return tekton.ActionTaskOwnedBy(existing, id.Kind, id.ResourceName, id.EnvName, id.Name)
+	}
+
+	legacy, buildDiags := r.buildTask(ctx, plan, tekton.GenerateNames(id.ResourceName, id.EnvName, id.Name).TaskName)
+	diags.Append(buildDiags...)
+	if diags.HasError() {
+		return tekton.ClaimTaken, diags
+	}
+	adopted, err := ops.AdoptExisting(ctx, legacy, actionTaskGVR, func(existing *unstructured.Unstructured) bool {
+		return owns(existing) && tekton.IsFacetsActionsTask(existing)
+	})
+	if err != nil {
+		diags.AddError("Error adopting Task", err.Error())
+		return tekton.ClaimTaken, diags
+	}
+	if adopted {
+		return tekton.ClaimAdopted, diags
 	}
 
 	base := tekton.GenerateActionTaskName(id.Kind, id.ResourceName, id.EnvName, id.Name)

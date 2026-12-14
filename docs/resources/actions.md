@@ -195,7 +195,15 @@ No schema is written to the Task. The `facets.cloud/result-schema` annotation wr
 **Writing the result:**
 
 - Write **one JSON object** to `$FACETS_RESULT_FILE`: the output type's attributes object.
-- Keep it under roughly **3.5 KB**. Tekton stores Task results in the container termination message, which is capped at 4 KB per pod and shared with Tekton's own bookkeeping; a larger result fails the step.
+- Keep it to about **1 KB**, which is safe for actions of up to about 8 steps. Tekton carries the result in each step container's termination message. Kubernetes caps that at 4 KiB per container and 12 KiB per pod, and splits the 12 KiB evenly across **all** of the pod's containers, including Tekton's two init containers (`prepare` and `place-scripts`). Each step therefore gets `min(4096, 12288 / (steps + 2))` bytes:
+
+  | Steps | Budget per step container |
+  |-------|---------------------------|
+  | 1     | 4096 bytes                |
+  | 2     | 3072 bytes                |
+  | 3     | about 2450 bytes          |
+
+  Tekton's own entries and the escaping of the JSON inside the message (every `"` becomes `\"`) use part of that budget. A result over it is cut short, can no longer be read, and the run fails.
 - Every step writes to the same file, and a plain `>` replaces whatever an earlier step wrote — the last write wins. To build the object across steps, have the first step write it and later steps merge into it:
 
   ```bash

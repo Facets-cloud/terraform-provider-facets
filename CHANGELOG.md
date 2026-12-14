@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a `facets_result` Task result;
   - `FACETS_RESULT_FILE=$(results.facets_result.path)` as the last env of every step.
 
-  The script writes one JSON object there, under roughly 3.5 KB.
+  The script writes one JSON object there, of about 1 KB at most. Tekton carries it in each step container's termination message, and Kubernetes splits 12 KiB per pod across all of the pod's containers, Tekton's two init containers included. A step's budget is `min(4096, 12288 / (steps + 2))` bytes, less Tekton's own entries and the JSON escaping: about 4 KB for one step, 3 KB for two.
 
   ```
   script  ->  $FACETS_RESULT_FILE  ->  Task result facets_result  ->  TaskRun status.results  ->  Facets validates against facets.yaml actions.<name>.output_type
@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **`facets_actions` with the same name on two resources of different kinds collided.** The Task name hashed resource name, environment and action name but not the kind, so `postgres/main` and `redis/main` each declaring `Restart` got one Task. New actions include the kind.
 - **`facets_actions` Create silently overwrote another action's Task** when the name was taken. Create now adopts a Task only when its labels and `facets.cloud/action-name` annotation (or `display_name` label, for older Tasks) say it is this action's own. Otherwise it tries `<hash>-2` … `<hash>-20`, then fails with a clear error. The credentials Secret follows the chosen name and is only written once the name is claimed, so another action's credentials are never overwritten.
+- **A 1.4 action that dropped out of state would have got a second Task.** After `terraform state rm` or a state reset, Create first adopts the action's Task under the original name formula, as an upgrade with state keeps using it, instead of creating a new one next to it (which the control plane would list as a duplicate action). It adopts only a `facets_actions` Task of the same identity: never a `facets_tekton_action_*` Task (it has a setup-credentials `ref` step) or a `facets_scale_actions` Task (it has the release-type label), which the same apply may be destroying.
 - **Renaming a `facets_actions` action failed the apply** with `failed to get current resource … not found`, and orphaned the old Task and Secret. Update derived the Task name again from the new name and looked for a Task under it. Changing `name`, `title`, `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` is now an in-place update of the same Task.
 - **`terraform import` of `facets_tekton_action_kubernetes` and `facets_actions` failed with `Value Conversion Error`** on the attributes import cannot reconstruct (`facets_environment`, `facets_resource`, `steps`, `params`, `labels`, ...). Import now writes only the attributes it recovers and leaves the rest null.
 - Validation no longer fails with a `Value Conversion Error` when `steps` is a known list with an unknown element, such as `steps = [var.ok ? local.a : local.b]`.

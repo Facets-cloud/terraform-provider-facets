@@ -15,9 +15,11 @@
 # (its identifier, and its key in facets.yaml actions:).
 #
 # Every step receives FACETS_RESULT_FILE. Write exactly one JSON object to it
-# (the attributes object, under roughly 3.5 KB), and Tekton captures it as the
-# `facets_result` Task result. Steps share the file: a later step's `>`
-# replaces an earlier step's output, so a later step should merge instead:
+# (the attributes object, about 1 KB at most: Kubernetes splits 12 KiB per pod
+# across every container, so the budget shrinks with each step), and Tekton
+# captures it as the `facets_result` Task result. Steps share the file: a
+# later step's `>` replaces an earlier step's output, so a later step should
+# merge instead:
 #   jq --arg v "$V" '. + {key: $v}' "$FACETS_RESULT_FILE" > /tmp/result.json
 #   mv /tmp/result.json "$FACETS_RESULT_FILE"
 
