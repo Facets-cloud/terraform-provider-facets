@@ -203,7 +203,7 @@ No schema is written to the Task. The `facets.cloud/result-schema` annotation wr
   | 2     | 3072 bytes                |
   | 3     | about 2450 bytes          |
 
-  Tekton's own entries and the escaping of the JSON inside the message (every `"` becomes `\"`) use part of that budget. A result over it is cut short, can no longer be read, and the run fails.
+  Tekton's own entries and the escaping of the JSON inside the message (every `"` becomes `\"`) use part of that budget. A result over it is cut short and Tekton silently drops it: the TaskRun still succeeds, with no result (seen on Tekton v1.2.0). Facets then fails a declared action's run as having no output.
 - Every step writes to the same file, and a plain `>` replaces whatever an earlier step wrote — the last write wins. To build the object across steps, have the first step write it and later steps merge into it:
 
   ```bash
