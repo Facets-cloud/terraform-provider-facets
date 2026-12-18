@@ -746,7 +746,7 @@ func (r *TektonActionKubernetesResource) ImportState(ctx context.Context, req re
 		"Only basic fields were imported. You must manually specify: facets_environment, facets_resource, steps, and params in your configuration.",
 	)
 
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(setImportedState(ctx, &resp.State, &state)...)
 }
 
 // buildTask creates the Tekton Task for Kubernetes workflows
