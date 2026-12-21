@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ```
 
   - `FACETS_RESULT_FILE` is reserved on every action, with `title` or without: a step that sets it fails validation. So adding `title` never turns a working step into a rejected one.
+  - Renaming a declared action starts a new result history: Facets keys history on the action's `name`, so the old history stays under the old name and the renamed action starts empty. Changing only `title` keeps it.
   - Steps share one result file: a plain `>` from a later step replaces an earlier one. Merge with `jq '. + {k: $v}' "$FACETS_RESULT_FILE"` to build the object across steps.
   - Not added to the deprecated `facets_tekton_action_kubernetes` or `facets_tekton_action_aws`, nor to `facets_scale_actions`.
 - **`title` on `facets_actions`** — what Facets shows for the action. Setting it makes `name` an identifier, and then `name` must be snake_case (`^[a-z][a-z0-9_]{0,62}$`); a violation fails the plan. It also switches the result plumbing on. Only an action with a title and a snake_case name can be declared in `facets.yaml` `actions:`, and so return a result.

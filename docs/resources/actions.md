@@ -22,7 +22,7 @@ An action's Task name is chosen **once, when the action is created**, and kept i
 - If a Task of that name already exists and belongs to **another** action (its `resource_kind`, `resource_name` and `environment_unique_name` labels or its `facets.cloud/action-name` annotation differ), it is left untouched and the next name is tried: `<hash>-2`, `<hash>-3`, … up to `<hash>-20`, after which the apply fails with the names it found taken. A Task that is this action's own — left behind by an apply whose state was never saved — is adopted and updated in place, so apply retries are safe.
 - The credentials Secret is named after the Task (`facets-action-creds-<task_name>`), so it follows whichever name was chosen. On create the Task is claimed first and the Secret written after, so credentials are never written into a Secret belonging to another action's Task; if the Secret cannot be written, a Task the apply just created is removed again.
 
-Because the name never changes, **renaming an action — or changing `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` — is an in-place update** of the same Task and Secret, with new labels and annotation. Only `namespace` forces replacement. `task_name`, `id` and `credentials_secret` stay known in such a plan rather than showing as `(known after apply)`.
+Because the name never changes, **renaming an action — or changing `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` — is an in-place update** of the same Task and Secret, with new labels and annotation. Only `namespace` forces replacement. `task_name`, `id` and `credentials_secret` stay known in such a plan rather than showing as `(known after apply)`. Renaming an action that returns a result does start a new result history, though; see [Returning a result](#returning-a-result).
 
 Actions created by earlier provider versions keep the Task and Secret names they already have (those hashed resource name, environment and action name only): upgrading recreates nothing, and an action without `title` plans no change at all; see [Upgrading to 1.5.0](#upgrading-to-150).
 
@@ -230,6 +230,7 @@ An action gets the plumbing only when its module sets `title` (and a snake_case 
 **Constraints:**
 
 - `FACETS_RESULT_FILE` is reserved on every action, with `title` or without: a step that sets it in `env` fails validation. Adding `title` therefore never turns a working step into a rejected one.
+- **Renaming a declared action starts a new result history.** Facets keys an action's result history on its `name` (the `facets.cloud/action-name` annotation), not on the Task, so after a rename the action's history starts empty under the new name, and the old history stays under the old name, where the renamed action no longer shows it. The `facets.yaml` `actions:` key has to be renamed with it. Changing only `title` keeps the history.
 - Removing the Task result or the action-name annotation out of band shows as drift (`result_contract`), and the next apply restores them. Removing the title annotation shows as drift on `title`. Plumbing added out of band to the Task of an action without `title` shows as drift too, and the next apply removes it.
 
 ## Why no StepAction
