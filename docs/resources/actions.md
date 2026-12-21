@@ -94,7 +94,8 @@ The comparison is exact: a key stored in the Secret that the module no longer su
 
 ```hcl
 resource "facets_actions" "stop_database" {
-  name         = "Stop Database"
+  name         = "stop_database"
+  title        = "Stop Database"
   description  = "Stops the database to save compute cost outside business hours"
   cloud_action = true
 
@@ -194,16 +195,6 @@ No schema is written to the Task. The `facets.cloud/result-schema` annotation wr
 
 The computed `result_contract` attribute follows `title`: it is planned as `v1` when `title` is set, null when it is not, and unknown (`known after apply`) while `title` is itself unknown at plan time — the apply then renders from the real value, so the plan and the result never disagree. Read records what the Task carries: `v1` for the whole plumbing, null for none of it, `""` for part of it. A Task that disagrees with its title therefore plans one in-place update, and one that agrees plans nothing.
 
-### Upgrading to 1.5.0
-
-**An action without `title` — every action written for 1.4 — plans no change.** 1.5.0 renders its Task exactly as 1.4 did, and its `result_contract` is planned and read as null, so the plan equals the state: no `~ update in-place`. A later update made for another reason renders the Task just as 1.4 would have.
-
-An action gets the plumbing only when its module sets `title` (and a snake_case `name`), as one in-place update of the same Task. An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
-
-**Release order:** deploy the control plane that reads the result contract (control-plane #3464) first, then publish provider 1.5.0 and make sure it reaches the provider mirror the Terraform runners install from, and only then release the raptor that makes a module declaring `actions:` require `facets >= 1.5.0` (raptor #733).
-
-**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
-
 **Writing the result:**
 
 - Write **one JSON object** to `$FACETS_RESULT_FILE`: the output type's attributes object.
@@ -232,6 +223,18 @@ An action gets the plumbing only when its module sets `title` (and a snake_case 
 - `FACETS_RESULT_FILE` is reserved on every action, with `title` or without: a step that sets it in `env` fails validation. Adding `title` therefore never turns a working step into a rejected one.
 - **Renaming a declared action starts a new result history.** Facets keys an action's result history on its `name` (the `facets.cloud/action-name` annotation), not on the Task, so after a rename the action's history starts empty under the new name, and the old history stays under the old name, where the renamed action no longer shows it. The `facets.yaml` `actions:` key has to be renamed with it. Changing only `title` keeps the history.
 - Removing the Task result or the action-name annotation out of band shows as drift (`result_contract`), and the next apply restores them. Removing the title annotation shows as drift on `title`. Plumbing added out of band to the Task of an action without `title` shows as drift too, and the next apply removes it.
+
+## Upgrading to 1.5.0
+
+**An action without `title` — every action written for 1.4 — plans no change.** 1.5.0 renders its Task exactly as 1.4 did, and its `result_contract` is planned and read as null, so the plan equals the state: no `~ update in-place`. A later update made for another reason renders the Task just as 1.4 would have.
+
+An action gets the plumbing only when its module sets `title` (and a snake_case `name`), as one in-place update of the same Task. An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
+
+**Release order:** deploy the control plane that reads the result contract (control-plane #3464) first, then publish provider 1.5.0 and make sure it reaches the provider mirror the Terraform runners install from, and only then release the raptor that makes a module declaring `actions:` require `facets >= 1.5.0` (raptor #733).
+
+**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A selective release of a module without a `>= 1.5.0` pin keeps the saved 1.4.x lock until the next full release, which is harmless for actions without `title`. A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
+
+**Rolling back to 1.4.0** is a no-op for actions without `title`; a module with a titled action then fails with `Unsupported argument "title"`, so roll back the module too.
 
 ## Why no StepAction
 
