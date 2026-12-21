@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -639,15 +640,43 @@ func assertDiag(t *testing.T, resp *resource.ValidateConfigResponse, wantErr str
 
 // A title unknown at plan can resolve to "" at apply, past the config
 // validator; the apply must fail rather than render half the contract.
-func TestNameGate_RejectsATitleThatResolvedEmpty(t *testing.T) {
-	diags := nameGateDiags(types.StringValue("scale_up"), types.StringValue(""))
-	if !diags.HasError() {
-		t.Fatal("an empty title passed the apply-time gate")
+func TestFacetsActionsBuildTask_RejectsATitleThatResolvedEmpty(t *testing.T) {
+	ctx := context.Background()
+	r, m := actionsModel(ctx, t, "scale_up", "", nil)
+	_, diags := r.buildTask(ctx, &m, testTaskName)
+	assertErrorContains(t, diags, "resolved to an empty string")
+	if n := len(diags.Errors()); n != 1 {
+		t.Errorf("empty title at apply produced %d errors, want 1: %v", n, diags)
 	}
-	if nameGateDiags(types.StringValue("scale_up"), types.StringNull()).HasError() {
+
+	if applyTitleDiags(types.StringNull()).HasError() {
 		t.Fatal("a null title must stay an old-style action")
 	}
-	if nameGateDiags(types.StringValue("scale_up"), types.StringUnknown()).HasError() {
+	if applyTitleDiags(types.StringUnknown()).HasError() {
 		t.Fatal("an unknown title is left for apply")
+	}
+	// The name gate leaves an empty title alone, so the error is reported once.
+	if nameGateDiags(types.StringValue("Scale Up"), types.StringValue("")).HasError() {
+		t.Fatal("nameGateDiags reported an empty title; that is applyTitleDiags' job")
+	}
+}
+
+// A literal title = "" in configuration is one error, from the schema's
+// LengthAtLeast(1) validator; ValidateConfig must not add a second one.
+func TestFacetsActionsValidateConfig_EmptyTitleIsOneError(t *testing.T) {
+	ctx := context.Background()
+	r, cfg := actionsConfig(ctx, t, "scale_up", "", nil)
+	diags := validateConfig(t, "facets_actions", r, cfg.Raw)
+	var errs []string
+	for _, d := range diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			errs = append(errs, d.Summary+": "+d.Detail)
+		}
+	}
+	if len(errs) != 1 {
+		t.Fatalf("title = \"\" produced %d errors, want exactly 1: %v", len(errs), errs)
+	}
+	if !strings.Contains(errs[0], "at least 1") {
+		t.Errorf("the one error is not the length validator's: %s", errs[0])
 	}
 }

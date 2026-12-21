@@ -877,7 +877,7 @@ func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.Im
 		CredentialsSecret:  types.StringValue(credentialsSecretName(taskName)),
 		// Only from the action-name annotation, which is lossless; never from
 		// the display_name label (see above).
-		Name:           importedActionName(task, types.StringNull()),
+		Name:           importedActionName(task),
 		Title:          titleFromTask(task),
 		ResultContract: resultContractFromTask(task),
 	}
@@ -1013,6 +1013,7 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		secretForSteps = plan.CredentialsSecret.ValueString()
 	}
 
+	diags.Append(applyTitleDiags(plan.Title)...)
 	diags.Append(nameGateDiags(plan.Name, plan.Title)...)
 	if diags.HasError() {
 		return nil, diags

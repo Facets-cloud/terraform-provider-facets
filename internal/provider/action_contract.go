@@ -100,13 +100,14 @@ func reservedEnvDiags(stepName string, envNames []string) diag.Diagnostics {
 	return diags
 }
 
-// importedActionName returns the name recorded on the Task, or fallback when
-// the Task predates the annotation.
-func importedActionName(task *unstructured.Unstructured, fallback types.String) types.String {
+// importedActionName returns the name recorded on the Task, or null when the
+// Task predates the annotation: import then leaves name to be supplied rather
+// than reconstruct it from the lossy display_name label.
+func importedActionName(task *unstructured.Unstructured) types.String {
 	if name, ok := tekton.ActionNameFromTask(task); ok {
 		return types.StringValue(name)
 	}
-	return fallback
+	return types.StringNull()
 }
 
 // titleFromTask returns the title annotation as an attribute value, null when
@@ -118,19 +119,28 @@ func titleFromTask(task *unstructured.Unstructured) types.String {
 	return types.StringNull()
 }
 
-// nameGateDiags enforces the naming convention for a new-style action: when
-// title is set, name is an identifier -- the action's key in facets.yaml
-// actions: -- and must be snake_case. Unknown values are left for apply.
-func nameGateDiags(name, title types.String) diag.Diagnostics {
+// applyTitleDiags rejects a title that resolved to "" at apply. The schema's
+// LengthAtLeast(1) validator catches a literal "" in configuration, but it
+// only sees configuration: a title unknown at plan can still resolve to "" at
+// apply, and rendering from it would put half the contract on the Task. Only
+// buildTask calls this, so a literal "" is reported once, by the validator.
+func applyTitleDiags(title types.String) diag.Diagnostics {
 	var diags diag.Diagnostics
-	if title.IsNull() || title.IsUnknown() {
-		return diags
-	}
-	// The title validator only sees configuration; a title unknown at plan can
-	// still resolve to "" at apply, which would render half the contract.
-	if title.ValueString() == "" {
+	if !title.IsNull() && !title.IsUnknown() && title.ValueString() == "" {
 		diags.AddAttributeError(path.Root("title"), "Invalid action title",
 			"title resolved to an empty string. Leave title unset for an action without output, or give it a value.")
+	}
+	return diags
+}
+
+// nameGateDiags enforces the naming convention for a new-style action: when
+// title is set, name is an identifier -- the action's key in facets.yaml
+// actions: -- and must be snake_case. Unknown values are left for apply. An
+// empty title is not its concern: the schema validator rejects it in
+// configuration and applyTitleDiags at apply.
+func nameGateDiags(name, title types.String) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if title.IsNull() || title.IsUnknown() || title.ValueString() == "" {
 		return diags
 	}
 	if name.IsNull() || name.IsUnknown() {
