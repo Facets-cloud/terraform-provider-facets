@@ -679,6 +679,72 @@ func TestFacetsActionsRead_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T) {
 	}
 }
 
+// --- Delete -----------------------------------------------------------------
+
+func doDelete(ctx context.Context, t *testing.T, r *FacetsActionsResource, state actionArgs) diag.Diagnostics {
+	t.Helper()
+	s := contractSchema(ctx, t, r)
+	st := tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, state)}
+	resp := &resource.DeleteResponse{State: st}
+	r.Delete(ctx, resource.DeleteRequest{State: st}, resp)
+	return resp.Diagnostics
+}
+
+// Delete removes the action's Task and Secret, with no warning.
+func TestFacetsActionsDelete_RemovesTaskAndSecret(t *testing.T) {
+	ctx := context.Background()
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"})
+	a := baseArgs()
+	created, diags := doCreate(ctx, t, r, a)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	taskName := created.TaskName.ValueString()
+
+	diags = doDelete(ctx, t, r, a.withTask(taskName))
+	if diags.HasError() || diags.WarningsCount() != 0 {
+		t.Errorf("Delete: %v", diags)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 0 {
+		t.Errorf("Task left behind: %v", names)
+	}
+	if secretExists(ctx, t, c, credentialsSecretName(taskName)) {
+		t.Error("Secret left behind")
+	}
+}
+
+// State with no task_name and not enough identity to derive one: Delete can't
+// tell which Task is the action's. It deletes nothing it would have to guess
+// at, still removes the resource, and warns -- naming the action -- so the
+// Task left in the cluster (which Facets still lists) is visible.
+func TestFacetsActionsDelete_WarnsWhenTaskNameUnknown(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	existing := renderedTask(ctx, t, a, legacyTaskName(a))
+	r, c := actionsWithFake(nil, existing)
+
+	state := a // task_name, id, credentials_secret null
+	state.env = ""
+
+	diags := doDelete(ctx, t, r, state)
+	if diags.HasError() {
+		t.Fatalf("Delete failed instead of warning: %v", diags)
+	}
+	found := false
+	for _, w := range diags.Warnings() {
+		if w.Summary() == "Task not deleted" && strings.Contains(w.Detail(), testActionName) &&
+			strings.Contains(w.Detail(), `facets_resource_name "db"`) && strings.Contains(w.Detail(), lifecycleNS) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no warning naming the action: %v", diags)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 {
+		t.Errorf("Delete touched Tasks it could not attribute: %v", names)
+	}
+}
+
 // --- Plan, through the real framework -------------------------------------
 
 // planAction runs PlanResourceChange through the provider server, so schema

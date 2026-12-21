@@ -435,7 +435,9 @@ func identityOf(ctx context.Context, m *FacetsActionsResourceModel) (id actionId
 // the original formula (tekton.GenerateNames) from the identity in state, which
 // is reproduced here so the action keeps its Task rather than being recreated.
 // fallback supplies any identity the state lacks. known is false when the name
-// cannot be derived yet because the identity is unknown.
+// cannot be derived: the identity is unknown, or the state lacks part of it
+// (hashing a blank name, resource or environment would only name a Task that
+// was never created).
 func existingTaskName(ctx context.Context, state, fallback *FacetsActionsResourceModel) (name string, known bool, diags diag.Diagnostics) {
 	if !state.TaskName.IsUnknown() && state.TaskName.ValueString() != "" {
 		return state.TaskName.ValueString(), true, diags
@@ -447,6 +449,9 @@ func existingTaskName(ctx context.Context, state, fallback *FacetsActionsResourc
 	}
 	id, known, diags := identityOf(ctx, src)
 	if !known || diags.HasError() {
+		return "", false, diags
+	}
+	if id.Name == "" || id.ResourceName == "" || id.EnvName == "" {
 		return "", false, diags
 	}
 	return tekton.GenerateNames(id.ResourceName, id.EnvName, id.Name).TaskName, true, diags
@@ -782,16 +787,21 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	ns := namespaceOrDefault(state.Namespace)
-	taskName, _, diags := existingTaskName(ctx, &state, nil)
+	taskName, known, diags := existingTaskName(ctx, &state, nil)
 	resp.Diagnostics.Append(diags...)
 
 	// Both objects belong to this action alone, so both go. Attempted
 	// best-effort: a failure on one must not leave the other behind, and both
 	// deletes are idempotent on NotFound so retries are safe.
 	var taskErr error
-	if taskName != "" {
+	if known && taskName != "" {
 		taskErr = ops.DeleteResource(ctx, ns, taskName,
 			actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource)
+	} else {
+		// Not an error: the resource is leaving state either way, and failing
+		// would only block the destroy. But a Task left behind still shows in
+		// Facets as an action, so say so rather than skip it silently.
+		resp.Diagnostics.Append(orphanedTaskWarning(ctx, &state, ns)...)
 	}
 	secretErr := ops.DeleteCredentialsSecret(ctx, ns, state.CredentialsSecret.ValueString())
 
@@ -803,6 +813,24 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 		// teardown is exactly what this delete exists to prevent.
 		resp.Diagnostics.AddError("Error deleting credentials Secret", secretErr.Error())
 	}
+}
+
+// orphanedTaskWarning reports that Delete could not tell which Task the action
+// had, naming the action as far as its state allows.
+func orphanedTaskWarning(ctx context.Context, state *FacetsActionsResourceModel, ns string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var env tekton.FacetsEnvironmentModel
+	if !state.FacetsEnvironment.IsNull() && !state.FacetsEnvironment.IsUnknown() {
+		_ = state.FacetsEnvironment.As(ctx, &env, basetypes.ObjectAsOptions{})
+	}
+	diags.AddWarning("Task not deleted",
+		fmt.Sprintf("facets_actions %q (facets_resource_name %q, environment %q, namespace %s) was removed "+
+			"from state, but its state records no task_name and not enough of the action's identity to "+
+			"derive one, so its Task was not deleted. If it has one, the Task is still in the cluster and "+
+			"Facets still lists it as an action: find it with `kubectl get tasks -n %s --show-labels` "+
+			"(labels resource_name, display_name, environment_unique_name) and delete it by hand.",
+			state.Name.ValueString(), state.FacetsResourceName.ValueString(), env.UniqueName.ValueString(), ns, ns))
+	return diags
 }
 
 // ImportState accepts "<task-name>" or "<namespace>/<task-name>".
