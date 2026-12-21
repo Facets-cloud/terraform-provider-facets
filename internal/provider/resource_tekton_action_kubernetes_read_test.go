@@ -5,7 +5,11 @@ import (
 	"testing"
 
 	"github.com/facets-cloud/terraform-provider-facets/internal/provider/tekton/testfake"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
@@ -100,7 +104,8 @@ func TestK8sReadResourceState_TaskNotFound_RemoveFromState(t *testing.T) {
 // Passes once issue #9 fix lands.
 //
 // See: https://github.com/Facets-cloud/terraform-provider-facets/issues/9
-//      RCA §9.1 (broader-framing reframe)
+//
+//	RCA §9.1 (broader-framing reframe)
 func TestK8sReadResourceState_TaskGet503_StateRetainedAndErrorSurfaced(t *testing.T) {
 	task := testfake.Task(k8sReadTestNamespace, k8sReadTestTaskName, nil)
 	r, c := resourceWithFake(task)
@@ -212,5 +217,48 @@ func TestK8sResource_FactorySeam_InjectsFakeClient(t *testing.T) {
 	}
 	if got != fakeClient {
 		t.Error("getClient returned a different client than the factory produced")
+	}
+}
+
+// --- import -------------------------------------------------------------------
+
+// facets_tekton_action_kubernetes import must succeed with the attributes it
+// cannot reconstruct (labels, steps, params, ...) left null. Handing the
+// partial model to State.Set failed with "Value Conversion Error" on the
+// first unset object attribute (facets_resource).
+func TestK8sImportState_PartialModel(t *testing.T) {
+	ctx := context.Background()
+	labels := map[string]string{
+		"display_name": "Get-DB-s-Status", "resource_name": "db",
+		"resource_kind": "postgres", "environment_unique_name": "dev",
+	}
+	r, _ := resourceWithFake(testfake.Task(k8sReadTestNamespace, k8sReadTestTaskName, labels))
+	s := contractSchema(ctx, t, r)
+	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: k8sReadTestNamespace + "/" + k8sReadTestTaskName}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ImportState: %v", resp.Diagnostics)
+	}
+
+	var name, taskName, resourceName types.String
+	var labelsAttr types.Map
+	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("name"), &name)...)
+	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("task_name"), &taskName)...)
+	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("facets_resource_name"), &resourceName)...)
+	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("labels"), &labelsAttr)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("reading imported state: %v", resp.Diagnostics)
+	}
+	if name.ValueString() != "Get-DB-s-Status" {
+		t.Errorf("imported name = %v, want the display_name label", name)
+	}
+	if taskName.ValueString() != k8sReadTestTaskName {
+		t.Errorf("imported task_name = %v, want %q", taskName, k8sReadTestTaskName)
+	}
+	if resourceName.ValueString() != "db" {
+		t.Errorf("imported facets_resource_name = %v, want \"db\"", resourceName)
+	}
+	if !labelsAttr.IsNull() {
+		t.Errorf("labels should be left null on import, got %v", labelsAttr)
 	}
 }

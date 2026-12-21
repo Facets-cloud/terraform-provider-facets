@@ -318,7 +318,7 @@ func TestFacetsActionsValidateConfig_ReservedEnvAlways(t *testing.T) {
 // A steps list can be known while an element is not (`steps = [var.ok ?
 // local.a : local.b]`). Validation must skip that element, not fail decoding
 // the whole list, and still check the known ones.
-func TestValidateConfig_UnknownStepElement(t *testing.T) {
+func TestFacetsActionsValidateConfig_UnknownStepElement(t *testing.T) {
 	ctx := context.Background()
 	r := &FacetsActionsResource{}
 	s := contractSchema(ctx, t, r)
@@ -364,51 +364,10 @@ func TestFacetsActionsImport_NameTitleAndContract(t *testing.T) {
 	}
 }
 
-// facets_tekton_action_kubernetes import must succeed with the attributes it
-// cannot reconstruct (labels, steps, params, ...) left null. Handing the
-// partial model to State.Set failed with "Value Conversion Error" on the
-// first unset object attribute (facets_resource).
-func TestK8sImportState_PartialModel(t *testing.T) {
-	ctx := context.Background()
-	labels := map[string]string{
-		"display_name": "Get-DB-s-Status", "resource_name": "db",
-		"resource_kind": "postgres", "environment_unique_name": "dev",
-	}
-	r, _ := resourceWithFake(testfake.Task(k8sReadTestNamespace, k8sReadTestTaskName, labels))
-	s := contractSchema(ctx, t, r)
-	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
-	r.ImportState(ctx, resource.ImportStateRequest{ID: k8sReadTestNamespace + "/" + k8sReadTestTaskName}, resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("ImportState: %v", resp.Diagnostics)
-	}
-
-	var name, taskName, resourceName types.String
-	var labelsAttr types.Map
-	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("name"), &name)...)
-	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("task_name"), &taskName)...)
-	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("facets_resource_name"), &resourceName)...)
-	resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("labels"), &labelsAttr)...)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("reading imported state: %v", resp.Diagnostics)
-	}
-	if name.ValueString() != "Get-DB-s-Status" {
-		t.Errorf("imported name = %v, want the display_name label", name)
-	}
-	if taskName.ValueString() != k8sReadTestTaskName {
-		t.Errorf("imported task_name = %v, want %q", taskName, k8sReadTestTaskName)
-	}
-	if resourceName.ValueString() != "db" {
-		t.Errorf("imported facets_resource_name = %v, want \"db\"", resourceName)
-	}
-	if !labelsAttr.IsNull() {
-		t.Errorf("labels should be left null on import, got %v", labelsAttr)
-	}
-}
-
 // Without the action-name annotation (an action without a title, or a Task
 // provider 1.4 rendered), facets_actions import leaves name null (the
 // display_name label is lossy) and records no contract.
-func TestImportState_NameWithoutAnnotation(t *testing.T) {
+func TestFacetsActionsImport_NameWithoutAnnotation(t *testing.T) {
 	ctx := context.Background()
 	labels := map[string]string{
 		"display_name": "Get-DB-s-Status", "resource_name": "db",
