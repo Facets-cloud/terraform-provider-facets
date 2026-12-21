@@ -62,6 +62,14 @@ The first change comes only when a module sets `title` on an action (and, with i
 
 An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
 
+### Release notes
+**Release order.** Each step needs the one before it:
+1. Merge and deploy control-plane #3464, which reads `facets.yaml` `actions:` and collects and validates the results.
+2. Tag `v1.5.0`, and make sure the release reaches the provider mirror the control plane's Terraform runners install from.
+3. Merge and release raptor #733. From then on `raptor module validate` makes a module that declares `facets.yaml` `actions:` require `facets >= 1.5.0`, which only resolves once step 2 is done.
+
+**Run a full release before a selective one.** A selective release reuses the environment's saved `.terraform.lock.hcl`. If that lock still pins a 1.4.x `facets` provider, a selective release of a module that requires `facets >= 1.5.0` fails `terraform init` ("locked provider … does not match configured version constraint") until the environment's next full release refreshes the lock. Run one full release of the environment first; selective releases work after that.
+
 ## [1.4.0] - 2026-12-10
 
 Covers 1.3.0 and 1.4.0.

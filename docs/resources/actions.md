@@ -200,6 +200,10 @@ The computed `result_contract` attribute follows `title`: it is planned as `v1` 
 
 An action gets the plumbing only when its module sets `title` (and a snake_case `name`), as one in-place update of the same Task. An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
 
+**Release order:** deploy the control plane that reads the result contract (control-plane #3464) first, then publish provider 1.5.0 and make sure it reaches the provider mirror the Terraform runners install from, and only then release the raptor that makes a module declaring `actions:` require `facets >= 1.5.0` (raptor #733).
+
+**Run a full release before a selective one.** A selective release reuses the environment's saved `.terraform.lock.hcl`. While that lock still pins a 1.4.x `facets` provider, a selective release of a module that requires `facets >= 1.5.0` fails `terraform init` ("locked provider … does not match configured version constraint"). The environment's next full release refreshes the lock; after that, selective releases work.
+
 **Writing the result:**
 
 - Write **one JSON object** to `$FACETS_RESULT_FILE`: the output type's attributes object.
