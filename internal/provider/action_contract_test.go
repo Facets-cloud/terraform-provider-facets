@@ -2,6 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -20,9 +24,10 @@ import (
 	"k8s.io/client-go/dynamic"
 )
 
-// Tests for the action-result contract on facets_actions (design v2): every
-// Task carries the result plumbing and the name/title annotations; the schema
-// lives in facets.yaml, not here. Configurations are built as raw tftypes
+// Tests for the action-result contract on facets_actions (design v2): the Task
+// of an action with a title carries the result plumbing and the name/title
+// annotations, and the Task of one without is exactly what provider 1.4
+// rendered; the schema lives in facets.yaml, not here. Configurations are built as raw tftypes
 // values against the resource's real schema and decoded through tfsdk.Config,
 // so the models under test are exactly what Terraform would hand the provider.
 
@@ -144,29 +149,100 @@ func buildActionsTask(ctx context.Context, t *testing.T, name, title interface{}
 	if diags.HasError() {
 		t.Fatalf("buildTask: %v", diags)
 	}
-	if m.ResultContract.ValueString() != tekton.ResultContractVersion {
-		t.Errorf("buildTask left result_contract = %v", m.ResultContract)
+	want := types.StringValue(tekton.ResultContractVersion)
+	if title == nil {
+		want = types.StringNull()
+	}
+	if !m.ResultContract.Equal(want) {
+		t.Errorf("buildTask left result_contract = %v, want %v", m.ResultContract, want)
 	}
 	return task
 }
 
 // --- the Task ---------------------------------------------------------------
 
-// An old-style action (no title) still gets the whole result plumbing, the raw
-// name and no title annotation.
-func TestFacetsActionsBuildTask_OldStyleGetsPlumbing(t *testing.T) {
+// An action without a title gets none of the result plumbing -- no annotation,
+// no Task result, no FACETS_RESULT_FILE -- and result_contract null.
+func TestFacetsActions_NoTitleRendersNoResultPlumbing(t *testing.T) {
 	task := buildActionsTask(context.Background(), t, testActionName, nil)
-	assertPlumbing(t, task)
-	ann := task.GetAnnotations()
-	if got := ann[tekton.ActionNameAnnotation]; got != testActionName {
-		t.Errorf("action-name annotation = %q, want %q (raw)", got, testActionName)
-	}
-	if _, found := ann[tekton.ActionTitleAnnotation]; found {
-		t.Errorf("title annotation without a title: %v", ann)
+	assertNoPlumbing(t, task)
+	if got := resultContractFromTask(task); !got.IsNull() {
+		t.Errorf("Read would record result_contract %v for it, want null", got)
 	}
 }
 
-func TestFacetsActionsBuildTask_NewStyleAnnotations(t *testing.T) {
+// The Task of an action without a title is byte-for-byte what provider 1.4.0
+// rendered for the same configuration. testdata/facets_actions_task_v1.4.0.json
+// was produced by v1.4.0's own buildTask (git archive v1.4.0) for the
+// configuration below, so any drift from 1.4 -- which would put every existing
+// action in its environment's next plan or apply -- fails here.
+func TestFacetsActions_NoTitleTaskMatchesV140(t *testing.T) {
+	t.Setenv("CLUSTER_ID", "c-1")
+	ctx := context.Background()
+	r := &FacetsActionsResource{
+		credsFromEnv: func() (map[string]string, error) { return map[string]string{"TOKEN": "x"}, nil },
+	}
+	s := contractSchema(ctx, t, r)
+	objType := s.Type().TerraformType(ctx).(tftypes.Object)
+	stepT := objType.AttributeTypes["steps"].(tftypes.List).ElementType.(tftypes.Object)
+	resT := stepT.AttributeTypes["resources"].(tftypes.Object)
+	paramsT := objType.AttributeTypes["params"].(tftypes.List)
+	mapS := tftypes.Map{ElementType: tftypes.String}
+	str := func(v string) tftypes.Value { return tftypes.NewValue(tftypes.String, v) }
+
+	run := stepRaw(ctx, s, "run", mapEnv(map[string]string{"B": "2", "A": "1"}))
+	var runFields map[string]tftypes.Value
+	if err := run.As(&runFields); err != nil {
+		t.Fatal(err)
+	}
+	runFields["resources"] = tftypes.NewValue(resT, map[string]tftypes.Value{
+		"requests": tftypes.NewValue(mapS, map[string]tftypes.Value{"cpu": str("100m")}),
+		"limits":   tftypes.NewValue(mapS, nil),
+	})
+	run = tftypes.NewValue(stepT, runFields)
+
+	vals := commonVals(ctx, s, testActionName, nil, stepsRaw(ctx, s, run, stepRaw(ctx, s, "report", nil)))
+	vals["cloud_action"] = tftypes.NewValue(tftypes.Bool, false)
+	vals["labels"] = tftypes.NewValue(mapS, map[string]tftypes.Value{"team": str("data")})
+	vals["params"] = tftypes.NewValue(paramsT, []tftypes.Value{
+		tftypes.NewValue(paramsT.ElementType, map[string]tftypes.Value{"name": str("replicas"), "type": str("string")}),
+	})
+	var m FacetsActionsResourceModel
+	if d := (tfsdk.Plan{Schema: s, Raw: rawFromSchema(ctx, s, vals)}).Get(ctx, &m); d.HasError() {
+		t.Fatalf("decoding: %v", d)
+	}
+
+	// 1.4 named the Task by the original formula; an upgraded action keeps it.
+	taskName := tekton.GenerateNames("db", "dev", testActionName).TaskName
+	task, diags := r.buildTask(ctx, &m, taskName)
+	if diags.HasError() {
+		t.Fatalf("buildTask: %v", diags)
+	}
+
+	golden, err := os.ReadFile(filepath.Join("testdata", "facets_actions_task_v1.4.0.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(task.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotV, wantV interface{}
+	if err := json.Unmarshal(got, &gotV); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(golden, &wantV); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotV, wantV) {
+		pretty, _ := json.MarshalIndent(gotV, "", "  ")
+		t.Errorf("Task differs from what v1.4.0 rendered.\n got: %s\nwant: %s", pretty, golden)
+	}
+}
+
+// An action with a title gets the whole plumbing, both annotations and
+// result_contract v1.
+func TestFacetsActions_TitleRendersResultPlumbing(t *testing.T) {
 	task := buildActionsTask(context.Background(), t, "scale_up", "Scale Up")
 	assertPlumbing(t, task)
 	ann := task.GetAnnotations()
@@ -178,11 +254,15 @@ func TestFacetsActionsBuildTask_NewStyleAnnotations(t *testing.T) {
 	}
 }
 
+// FACETS_RESULT_FILE is reserved on every action, with a title or without, so
+// adding a title never turns a working step into a rejected one.
 func TestFacetsActionsBuildTask_ReservedEnvRejected(t *testing.T) {
 	ctx := context.Background()
-	r, m := actionsModel(ctx, t, "scale_up", "Scale Up", map[string]string{"FACETS_RESULT_FILE": "/tmp/x"})
-	_, diags := r.buildTask(ctx, &m, testTaskName)
-	assertErrorContains(t, diags, "reserved")
+	for _, title := range []interface{}{"Scale Up", nil} {
+		r, m := actionsModel(ctx, t, "scale_up", title, map[string]string{"FACETS_RESULT_FILE": "/tmp/x"})
+		_, diags := r.buildTask(ctx, &m, testTaskName)
+		assertErrorContains(t, diags, "reserved")
+	}
 }
 
 // buildTask enforces the gate too, for configuration that was unknown at
@@ -324,8 +404,9 @@ func TestK8sImportState_PartialModel(t *testing.T) {
 	}
 }
 
-// Without the action-name annotation, facets_actions import leaves name null
-// (the display_name label is lossy) and records no contract.
+// Without the action-name annotation (an action without a title, or a Task
+// provider 1.4 rendered), facets_actions import leaves name null (the
+// display_name label is lossy) and records no contract.
 func TestImportState_NameWithoutAnnotation(t *testing.T) {
 	ctx := context.Background()
 	labels := map[string]string{
@@ -349,8 +430,8 @@ func TestImportState_NameWithoutAnnotation(t *testing.T) {
 	if !name.IsNull() {
 		t.Errorf("facets_actions imported name %v from a lossy label", name)
 	}
-	if contract.ValueString() != "" {
-		t.Errorf("legacy Task imported result_contract %v", contract)
+	if !contract.IsNull() {
+		t.Errorf("legacy Task imported result_contract %v, want null", contract)
 	}
 }
 
@@ -394,23 +475,36 @@ func TestFacetsActionsSchema_V2Attributes(t *testing.T) {
 	}
 }
 
-// The modifier always plans the current version: null (state from provider
-// 1.4 or earlier) and "" (a Task without the plumbing) both become a diff,
-// "v1" stays as it is. Destroy plans are left alone.
+// The modifier plans from title alone, whatever the state holds: v1 when title
+// is set, null when it is not, unknown while it is unknown. Destroy plans are
+// left alone.
 func TestResultContractModifier(t *testing.T) {
 	ctx := context.Background()
 	s := contractSchema(ctx, t, NewFacetsActionsResource())
-	planRaw := rawFromSchema(ctx, s, map[string]tftypes.Value{})
-	for _, state := range []types.String{types.StringNull(), types.StringValue(""), types.StringValue("v1"), types.StringUnknown()} {
-		req := planmodifier.StringRequest{
-			Plan:       tfsdk.Plan{Schema: s, Raw: planRaw},
-			StateValue: state,
-			PlanValue:  types.StringUnknown(),
-		}
-		resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
-		resultContractModifier{}.PlanModifyString(ctx, req, resp)
-		if resp.PlanValue.ValueString() != tekton.ResultContractVersion {
-			t.Errorf("state %v planned %v", state, resp.PlanValue)
+	cases := []struct {
+		title interface{}
+		want  types.String
+	}{
+		{"Scale Up", types.StringValue(tekton.ResultContractVersion)},
+		{nil, types.StringNull()},
+		{tftypes.UnknownValue, types.StringUnknown()},
+	}
+	for _, c := range cases {
+		planRaw := rawFromSchema(ctx, s, map[string]tftypes.Value{"title": tftypes.NewValue(tftypes.String, c.title)})
+		for _, state := range []types.String{types.StringNull(), types.StringValue(""), types.StringValue("v1"), types.StringUnknown()} {
+			req := planmodifier.StringRequest{
+				Plan:       tfsdk.Plan{Schema: s, Raw: planRaw},
+				StateValue: state,
+				PlanValue:  types.StringUnknown(),
+			}
+			resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
+			resultContractModifier{}.PlanModifyString(ctx, req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("title %v: %v", c.title, resp.Diagnostics)
+			}
+			if !resp.PlanValue.Equal(c.want) {
+				t.Errorf("title %v, state %v: planned %v, want %v", c.title, state, resp.PlanValue, c.want)
+			}
 		}
 	}
 	destroy := planmodifier.StringRequest{
@@ -421,6 +515,39 @@ func TestResultContractModifier(t *testing.T) {
 	resultContractModifier{}.PlanModifyString(ctx, destroy, resp)
 	if !resp.PlanValue.IsNull() {
 		t.Errorf("destroy planned %v", resp.PlanValue)
+	}
+}
+
+// Read records v1 for the whole contract, null for none of it and "" for part
+// of it, so only a Task that disagrees with its title plans a change.
+func TestResultContractFromTask(t *testing.T) {
+	ctx := context.Background()
+	full := buildActionsTask(ctx, t, "scale_up", "Scale Up")
+	if got := resultContractFromTask(full); !got.Equal(types.StringValue(tekton.ResultContractVersion)) {
+		t.Errorf("full plumbing: %v", got)
+	}
+	if got := resultContractFromTask(buildActionsTask(ctx, t, testActionName, nil)); !got.IsNull() {
+		t.Errorf("no plumbing: %v, want null", got)
+	}
+	partials := map[string]func(*unstructured.Unstructured){
+		"no result":      func(u *unstructured.Unstructured) { unstructured.RemoveNestedField(u.Object, "spec", "results") },
+		"no annotations": func(u *unstructured.Unstructured) { u.SetAnnotations(nil) },
+		"only the title annotation": func(u *unstructured.Unstructured) {
+			u.SetAnnotations(map[string]string{tekton.ActionTitleAnnotation: "Scale Up"})
+			unstructured.RemoveNestedField(u.Object, "spec", "results")
+			steps, _, _ := unstructured.NestedSlice(u.Object, "spec", "steps")
+			for _, st := range steps {
+				delete(st.(map[string]interface{}), "env")
+			}
+			_ = unstructured.SetNestedSlice(u.Object, steps, "spec", "steps")
+		},
+	}
+	for name, strip := range partials {
+		task := full.DeepCopy()
+		strip(task)
+		if got := resultContractFromTask(task); !got.Equal(types.StringValue("")) {
+			t.Errorf("%s: %v, want \"\"", name, got)
+		}
 	}
 }
 
@@ -448,6 +575,29 @@ func assertPlumbing(t *testing.T, task *unstructured.Unstructured) {
 		names := envNames(s)
 		if len(names) == 0 || names[len(names)-1] != tekton.ResultFileEnvVar {
 			t.Errorf("step %d env = %v, want %s last", i, names, tekton.ResultFileEnvVar)
+		}
+	}
+}
+
+// assertNoPlumbing checks the Task carries no part of the result contract:
+// what an action without a title, and every Task provider 1.4, renders.
+func assertNoPlumbing(t *testing.T, task *unstructured.Unstructured) {
+	t.Helper()
+	if tekton.HasResultPlumbing(task) {
+		t.Errorf("Task carries result plumbing: annotations=%v", task.GetAnnotations())
+	}
+	if ann := task.GetAnnotations(); len(ann) != 0 {
+		t.Errorf("annotations = %v, want none", ann)
+	}
+	if _, found, _ := unstructured.NestedFieldNoCopy(task.Object, "spec", "results"); found {
+		t.Error("Task has spec.results")
+	}
+	steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+	for i, s := range steps {
+		for _, n := range envNames(s) {
+			if n == tekton.ResultFileEnvVar {
+				t.Errorf("step %d sets %s", i, n)
+			}
 		}
 	}
 }

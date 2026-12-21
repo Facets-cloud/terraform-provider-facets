@@ -88,9 +88,10 @@ func ActionTaskNameCandidate(base string, attempt int) string {
 //
 // The generated resource_kind, resource_name and environment_unique_name labels
 // must equal the sanitized values. The action's name is compared against the
-// facets.cloud/action-name annotation, which holds it verbatim; a Task written
-// before every facets_actions Task carried that annotation is compared on its
-// display_name label instead, sanitized like the others.
+// facets.cloud/action-name annotation, which holds it verbatim; a Task without
+// that annotation -- an action without a title, or any Task provider 1.4
+// rendered -- is compared on its display_name label instead, sanitized like
+// the others.
 func ActionTaskOwnedBy(task *unstructured.Unstructured, resourceKind, resourceName, envName, actionName string) bool {
 	labels := task.GetLabels()
 	if labels["resource_kind"] != SanitizeLabelValue(resourceKind) ||

@@ -9,13 +9,15 @@ import (
 
 // The action-result contract shared with the Facets control plane.
 //
-// Every facets_actions Task can return one JSON object. The provider gives
-// every Task the plumbing for it -- a facets_result Task result, and
-// FACETS_RESULT_FILE on every user step -- plus the action's name and title as
-// annotations. Whether a result is collected is not the provider's business:
-// the module declares it in facets.yaml (actions.<name>.output_type), and the
-// control plane validates the result against that output type. The Task
-// carries no schema.
+// A facets_actions Task can return one JSON object. The provider gives the
+// Task of every action that sets title the plumbing for it -- a facets_result
+// Task result, and FACETS_RESULT_FILE on every user step -- plus the action's
+// name and title as annotations. An action without a title gets none of it:
+// its Task is exactly what provider 1.4 rendered, so upgrading changes nothing
+// for it. Whether a result is collected is not the provider's business: the
+// module declares it in facets.yaml (actions.<name>.output_type), which only
+// an action with a title can be, and the control plane validates the result
+// against that output type. The Task carries no schema.
 //
 // Every value here is matched byte-for-byte by the control plane. Do not change
 // any of them without changing it there too.
@@ -41,8 +43,7 @@ const (
 	ResultFileEnvValue = "$(results." + ResultName + ".path)"
 
 	// ResultContractVersion is the value of result_contract for a Task that
-	// carries the whole contract. A Task rendered before the contract existed
-	// reads as "", which is what makes its next plan an in-place update.
+	// carries the whole contract, which is what an action with a title plans.
 	ResultContractVersion = "v1"
 )
 
@@ -54,8 +55,10 @@ var ActionNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 // ActionNameRule describes ActionNamePattern in messages.
 const ActionNameRule = "lowercase letters, digits and underscores, starting with a letter, at most 63 characters (e.g. scale_up)"
 
-// ActionAnnotations returns the annotations every facets_actions Task carries:
-// the name always, the title when it is set.
+// ActionAnnotations returns the annotations of the Task of an action that sets
+// title: its name verbatim and its title. An action without a title gets no
+// annotations at all (see the contract above); ActionAnnotations still omits
+// an empty title rather than writing a blank one.
 func ActionAnnotations(name, title string) map[string]interface{} {
 	a := map[string]interface{}{ActionNameAnnotation: name}
 	if title != "" {
@@ -85,13 +88,16 @@ func ApplyResultEnv(step map[string]interface{}) {
 	AddEnvVar(step, ResultFileEnvVar, ResultFileEnvValue)
 }
 
-// CheckReservedEnv rejects a step env that sets FACETS_RESULT_FILE. The
-// provider injects it on every step, and a second definition would make the
-// result path depend on which of the two Kubernetes happens to apply.
+// CheckReservedEnv rejects a step env that sets FACETS_RESULT_FILE, whether or
+// not the action has a title. The provider injects it on every step of an
+// action with a title, where a second definition would make the result path
+// depend on which of the two Kubernetes happens to apply; reserving it on
+// every action keeps adding a title from ever turning a working step into a
+// rejected one.
 func CheckReservedEnv(stepName string, envNames []string) error {
 	for _, n := range envNames {
 		if n == ResultFileEnvVar {
-			return fmt.Errorf("step %q sets %s, which is reserved: the provider sets it on every step", stepName, ResultFileEnvVar)
+			return fmt.Errorf("step %q sets %s, which is reserved: the provider sets it on every step of an action with a title", stepName, ResultFileEnvVar)
 		}
 	}
 	return nil
@@ -104,9 +110,8 @@ const legacyResultSchemaAnnotation = "facets.cloud/result-schema"
 // ResultContractOf reports the result contract a rendered Task carries:
 // ResultContractVersion when it has the action-name annotation, the
 // facets_result result and FACETS_RESULT_FILE on every non-ref step, and no
-// legacy result-schema annotation; "" otherwise, so the next plan shows one
-// in-place update that restores it. A Task rendered by provider 1.4 or earlier
-// has none of it.
+// legacy result-schema annotation; "" otherwise. A Task rendered by provider
+// 1.4 or earlier, or for an action without a title, has none of it.
 func ResultContractOf(task *unstructured.Unstructured) string {
 	annotations := task.GetAnnotations()
 	if _, ok := annotations[ActionNameAnnotation]; !ok {
@@ -139,6 +144,40 @@ func ResultContractOf(task *unstructured.Unstructured) string {
 		}
 	}
 	return ResultContractVersion
+}
+
+// HasResultPlumbing reports whether a rendered Task carries any part of the
+// result contract: either annotation, the legacy result-schema annotation, the
+// facets_result result, or FACETS_RESULT_FILE on any step. A Task with none of
+// it is exactly what an action without a title renders; one with only part of
+// it has to be re-rendered whichever way its title points.
+func HasResultPlumbing(task *unstructured.Unstructured) bool {
+	annotations := task.GetAnnotations()
+	for _, key := range []string{ActionNameAnnotation, ActionTitleAnnotation, legacyResultSchemaAnnotation} {
+		if _, ok := annotations[key]; ok {
+			return true
+		}
+	}
+	results, _, _ := unstructured.NestedSlice(task.Object, "spec", "results")
+	for _, r := range results {
+		if m, ok := r.(map[string]interface{}); ok && m["name"] == ResultName {
+			return true
+		}
+	}
+	steps, _, _ := unstructured.NestedSlice(task.Object, "spec", "steps")
+	for _, s := range steps {
+		step, ok := s.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		env, _ := step["env"].([]interface{})
+		for _, e := range env {
+			if m, ok := e.(map[string]interface{}); ok && m["name"] == ResultFileEnvVar {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // stepHasEnv reports whether a step sets name=value in its env list.

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -52,14 +53,33 @@ func (a actionArgs) withTask(taskName string) actionArgs {
 	a.taskName = taskName
 	a.id = lifecycleNS + "/" + taskName
 	a.credsSecret = credentialsSecretName(taskName)
-	a.resultContract = tekton.ResultContractVersion
+	a.resultContract = contractFor(a.title)
 	return a
 }
 
 func (a actionArgs) unknownComputed() actionArgs {
 	a.taskName, a.id, a.credsSecret = tftypes.UnknownValue, tftypes.UnknownValue, tftypes.UnknownValue
-	a.resultContract = tekton.ResultContractVersion // what the plan modifier plans
+	a.resultContract = contractFor(a.title) // what the plan modifier plans
 	return a
+}
+
+// titled returns a as an action with a title, whose name is then snake_case.
+func (a actionArgs) titled() actionArgs {
+	a.name, a.title = "get_db_status", "Get DB status"
+	return a
+}
+
+// contractFor is the result_contract planned, and recorded, for title: v1 when
+// it is set, null when it is not, unknown while it is unknown.
+func contractFor(title interface{}) interface{} {
+	switch title.(type) {
+	case nil:
+		return nil
+	case string:
+		return tekton.ResultContractVersion
+	default:
+		return tftypes.UnknownValue
+	}
 }
 
 func actionRaw(ctx context.Context, s schema.Schema, a actionArgs) tftypes.Value {
@@ -224,10 +244,21 @@ func TestFacetsActionsCreate_NewFormulaAndAnnotation(t *testing.T) {
 		t.Error("credentials Secret not created")
 	}
 
-	// The raw name is annotated and the result plumbing is on every Task.
-	task := getLifecycleTask(ctx, t, c, want)
-	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
-		t.Errorf("action-name annotation = %q, want %q", got, testActionName)
+	// No title: the Task is what 1.4 rendered, with no result plumbing.
+	assertNoPlumbing(t, getLifecycleTask(ctx, t, c, want))
+	if !m.ResultContract.IsNull() {
+		t.Errorf("result_contract = %v, want null", m.ResultContract)
+	}
+
+	// With a title: the raw name is annotated and the plumbing is there.
+	titled := a.titled()
+	m, diags = doCreate(ctx, t, r, titled)
+	if diags.HasError() {
+		t.Fatalf("Create (titled): %v", diags)
+	}
+	task := getLifecycleTask(ctx, t, c, m.TaskName.ValueString())
+	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != titled.name {
+		t.Errorf("action-name annotation = %q, want %q", got, titled.name)
 	}
 	assertPlumbing(t, task)
 	if m.ResultContract.ValueString() != tekton.ResultContractVersion {
@@ -276,13 +307,16 @@ func TestFacetsActionsCreate_CollisionWithAnotherActionTakesNextName(t *testing.
 // is adopted, so retries converge instead of piling up suffixed copies.
 func TestFacetsActionsCreate_AdoptsItsOwnTask(t *testing.T) {
 	for _, withAnnotation := range []bool{true, false} {
-		name := "annotated"
+		name := "annotated (title)"
 		if !withAnnotation {
 			name = "display_name label only"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			a := baseArgs()
+			if withAnnotation {
+				a = a.titled()
+			}
 			base := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
 			stale := renderedTask(ctx, t, a, base)
 			unstructured.RemoveNestedField(stale.Object, "spec", "steps")
@@ -330,7 +364,7 @@ func TestFacetsActionsCreate_AdoptsLegacyTaskOfLostState(t *testing.T) {
 	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != legacy {
 		t.Errorf("want only the adopted legacy Task, got %v", names)
 	}
-	assertPlumbing(t, getLifecycleTask(ctx, t, c, legacy))
+	assertNoPlumbing(t, getLifecycleTask(ctx, t, c, legacy)) // no title: still the 1.4 shape
 	if m.CredentialsSecret.ValueString() != credentialsSecretName(legacy) || !secretExists(ctx, t, c, credentialsSecretName(legacy)) {
 		t.Errorf("credentials Secret does not follow the adopted name: %v", m.CredentialsSecret)
 	}
@@ -436,9 +470,9 @@ func TestFacetsActionsUpdate_OldFormulaTaskNameIsKept(t *testing.T) {
 	stripPlumbing(existing) // rendered by provider 1.4 or earlier
 	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, existing)
 
-	prior := a.withTask(old)
-	prior.resultContract = "" // what Read records for that Task
+	prior := a.withTask(old) // result_contract null: what Read records for that Task
 	planned := a.withTask(old)
+	planned.name = "Restart DB" // any change that makes Terraform call Update
 	m := doUpdate(ctx, t, r, prior, planned)
 
 	if m.TaskName.ValueString() != old || m.CredentialsSecret.ValueString() != credentialsSecretName(old) ||
@@ -448,13 +482,10 @@ func TestFacetsActionsUpdate_OldFormulaTaskNameIsKept(t *testing.T) {
 	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != old {
 		t.Errorf("want only the original Task, got %v", names)
 	}
-	task := getLifecycleTask(ctx, t, c, old)
-	if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != testActionName {
-		t.Errorf("action-name annotation = %q after update", got)
-	}
-	assertPlumbing(t, task)
-	if m.ResultContract.ValueString() != tekton.ResultContractVersion {
-		t.Errorf("result_contract = %v", m.ResultContract)
+	// Still no title: the update keeps the 1.4 shape.
+	assertNoPlumbing(t, getLifecycleTask(ctx, t, c, old))
+	if !m.ResultContract.IsNull() {
+		t.Errorf("result_contract = %v, want null", m.ResultContract)
 	}
 	if !secretExists(ctx, t, c, credentialsSecretName(old)) {
 		t.Error("Secret not written under the existing name")
@@ -502,9 +533,14 @@ func TestFacetsActionsUpdate_IdentityChangesKeepTheTask(t *testing.T) {
 				labels["environment_unique_name"] != planned.env {
 				t.Errorf("labels not updated: %v", labels)
 			}
+			if planned.title == nil {
+				assertNoPlumbing(t, task)
+				return
+			}
 			if got := task.GetAnnotations()[tekton.ActionNameAnnotation]; got != planned.name {
 				t.Errorf("action-name annotation = %q, want %q", got, planned.name)
 			}
+			assertPlumbing(t, task)
 		})
 	}
 }
@@ -531,11 +567,12 @@ func TestFacetsActionsUpdate_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T)
 
 // --- Read / import ----------------------------------------------------------
 
-// Read and import record the result contract the Task carries.
+// Read and import record the result contract the Task carries: v1 for the
+// whole of it, null for none.
 func TestFacetsActionsReadAndImport_RecordContract(t *testing.T) {
 	ctx := context.Background()
 	r, c := actionsWithFake(nil)
-	a := baseArgs()
+	a := baseArgs().titled()
 	created, diags := doCreate(ctx, t, r, a)
 	if diags.HasError() {
 		t.Fatalf("Create: %v", diags)
@@ -553,8 +590,7 @@ func TestFacetsActionsReadAndImport_RecordContract(t *testing.T) {
 		return resp.State
 	}
 
-	// State from provider 1.4 or earlier has no result_contract: Read records
-	// the Task's.
+	// State without result_contract: Read records the Task's.
 	prior := a.withTask(taskName)
 	prior.resultContract = nil
 	if got := getString(ctx, t, read(prior), "result_contract"); got.ValueString() != tekton.ResultContractVersion {
@@ -566,22 +602,22 @@ func TestFacetsActionsReadAndImport_RecordContract(t *testing.T) {
 	if importResp.Diagnostics.HasError() {
 		t.Fatalf("ImportState: %v", importResp.Diagnostics)
 	}
-	if got := getString(ctx, t, importResp.State, "name"); got.ValueString() != testActionName {
-		t.Errorf("imported name = %v, want %q", got, testActionName)
+	if got := getString(ctx, t, importResp.State, "name"); got.ValueString() != a.name {
+		t.Errorf("imported name = %v, want %q", got, a.name)
 	}
 	if got := getString(ctx, t, importResp.State, "result_contract"); got.ValueString() != tekton.ResultContractVersion {
 		t.Errorf("imported result_contract = %v", got)
 	}
 
-	// The same Task as provider 1.4 rendered it: Read records "", which plans
-	// the in-place update that adds the plumbing.
+	// The same Task as provider 1.4 rendered it: Read records null, which the
+	// title's planned v1 turns into the in-place update that adds the plumbing.
 	task := getLifecycleTask(ctx, t, c, taskName)
 	stripPlumbing(task)
 	if _, err := c.Resource(testfake.TaskGVR).Namespace(lifecycleNS).Update(ctx, task, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := getString(ctx, t, read(a.withTask(taskName)), "result_contract"); got.ValueString() != "" {
-		t.Errorf("result_contract for a legacy Task = %v, want \"\"", got)
+	if got := getString(ctx, t, read(a.withTask(taskName)), "result_contract"); !got.IsNull() {
+		t.Errorf("result_contract for a Task without the plumbing = %v, want null", got)
 	}
 }
 
@@ -719,34 +755,183 @@ func plannedString(t *testing.T, v tftypes.Value, attr string) tftypes.Value {
 	return m[attr]
 }
 
-// After upgrading the provider, an existing action -- Task named by the
-// original formula -- plans exactly one change: result_contract, in place,
-// which adds the result plumbing. Once the Task carries it there is no diff.
-func TestFacetsActionsPlan_UpgradeIsOneInPlaceUpdate(t *testing.T) {
+// After upgrading the provider, an existing action without a title plans no
+// change at all. Its state is what 1.4 stored (no title, no result_contract);
+// Read of its 1.4 Task records result_contract null; the plan keeps it null,
+// so planned == prior state and Terraform shows nothing for the resource.
+func TestFacetsActions_UpgradeWithoutTitlePlansNoDiff(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	legacy := legacyTaskName(a)
+
+	// Read of the Task 1.4 rendered, from the state 1.4 stored.
+	old := renderedTask(ctx, t, a, legacy)
+	stripPlumbing(old) // a no-op for an action without a title; kept as the 1.4 definition
+	r, _ := actionsWithFake(map[string]string{"TOKEN": "x"}, old)
+	s := contractSchema(ctx, t, r)
+	state14 := a.withTask(legacy)
+	state14.resultContract = nil
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, state14)}}
+	r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", resp.Diagnostics)
+	}
+	if !resp.State.Raw.Equal(actionRaw(ctx, s, state14)) {
+		diffs, _ := resp.State.Raw.Diff(actionRaw(ctx, s, state14))
+		t.Errorf("Read changed the 1.4 state: %v", diffs)
+	}
+
+	planned, replace, diags := planActionFull(ctx, t, state14, state14)
+	if len(replace) != 0 {
+		t.Errorf("upgrade requires replacement: %v", replace)
+	}
+	if want := actionRaw(ctx, s, state14); !planned.Equal(want) {
+		diffs, _ := planned.Diff(want)
+		t.Errorf("upgrade without a title plans a diff: %v", diffs)
+	}
+	if hasWarning(diags, "has no title") {
+		t.Errorf("unchanged action without a title warned on upgrade: %v", diags)
+	}
+}
+
+// Whatever disagrees with its title plans one in-place update, and agreeing
+// plans none:
+//   - an action given a title (its Task has no plumbing yet) plans v1;
+//   - an action without a title whose Task still has the plumbing -- rendered
+//     by a 1.5 pre-release, or with the title just removed -- plans null;
+//   - a Task with only part of the plumbing ("") plans whatever the title says.
+func TestFacetsActionsPlan_ContractFollowsTitle(t *testing.T) {
 	ctx := context.Background()
 	s := contractSchema(ctx, t, NewFacetsActionsResource())
 	a := baseArgs()
-	current := a.withTask(legacyTaskName(a))
+	taskName := legacyTaskName(a)
 
-	for name, before := range map[string]interface{}{"state from <= 1.4 (null)": nil, "Task without plumbing": ""} {
-		t.Run(name, func(t *testing.T) {
-			state := current
-			state.resultContract = before
-			planned, replace := planAction(ctx, t, state, state)
+	type contractCase struct {
+		name            string
+		state, proposed actionArgs
+		wantContract    interface{}
+		wantUnchanged   bool
+	}
+	cases := []contractCase{
+		{"titled, plumbing present", a.titled().withTask(taskName), a.titled().withTask(taskName), tekton.ResultContractVersion, true},
+		{"untitled, no plumbing", a.withTask(taskName), a.withTask(taskName), nil, true},
+		{"title added", a.withTask(taskName), a.titled().withTask(taskName), tekton.ResultContractVersion, false},
+		{"title removed", a.titled().withTask(taskName), a.withTask(taskName), nil, false},
+	}
+	untitledWithPlumbing := a.withTask(taskName)
+	untitledWithPlumbing.resultContract = tekton.ResultContractVersion
+	cases = append(cases, contractCase{"untitled, plumbing left by a pre-release", untitledWithPlumbing, untitledWithPlumbing, nil, false})
+	for _, title := range []interface{}{nil, "Get DB status"} {
+		partial := a.withTask(taskName)
+		if title != nil {
+			partial = a.titled().withTask(taskName)
+		}
+		partial.resultContract = ""
+		cases = append(cases, contractCase{fmt.Sprintf("partial plumbing, title %v", title), partial, partial, contractFor(title), false})
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			planned, replace := planAction(ctx, t, c.state, c.proposed)
 			if len(replace) != 0 {
-				t.Errorf("upgrade requires replacement: %v", replace)
+				t.Errorf("requires replacement: %v", replace)
 			}
-			if want := actionRaw(ctx, s, current); !planned.Equal(want) {
-				diffs, _ := planned.Diff(want)
-				t.Errorf("planned != state with result_contract %q: %v", tekton.ResultContractVersion, diffs)
+			if got := plannedString(t, planned, "result_contract"); !got.Equal(tftypes.NewValue(tftypes.String, c.wantContract)) {
+				t.Errorf("planned result_contract = %v, want %v", got, c.wantContract)
+			}
+			if unchanged := planned.Equal(actionRaw(ctx, s, c.state)); unchanged != c.wantUnchanged {
+				diffs, _ := planned.Diff(actionRaw(ctx, s, c.state))
+				t.Errorf("unchanged = %v, want %v (diffs %v)", unchanged, c.wantUnchanged, diffs)
 			}
 		})
 	}
+}
 
-	planned, replace := planAction(ctx, t, current, current)
-	if want := actionRaw(ctx, s, current); !planned.Equal(want) || len(replace) != 0 {
-		diffs, _ := planned.Diff(want)
-		t.Errorf("a Task with the plumbing produced a diff: %v %v", diffs, replace)
+// An unknown title plans result_contract unknown rather than guessing: the
+// apply then renders from the known title and reports whatever it rendered,
+// which an unknown planned value always matches.
+func TestFacetsActionsPlan_UnknownTitlePlansUnknownContract(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs().titled()
+	state := a.withTask(legacyTaskName(a))
+	proposed := state
+	proposed.title = tftypes.UnknownValue
+	planned, _ := planAction(ctx, t, state, proposed)
+	if got := plannedString(t, planned, "result_contract"); got.IsKnown() {
+		t.Errorf("planned result_contract = %v, want unknown", got)
+	}
+
+	// Create with an unknown title, then apply with either outcome: the state
+	// Create returns is consistent with the unknown plan either way.
+	for _, title := range []interface{}{nil, "Get DB status"} {
+		r, c := actionsWithFake(nil)
+		applied := a
+		applied.title = title
+		m, diags := doCreate(ctx, t, r, applied)
+		if diags.HasError() {
+			t.Fatalf("Create (title %v): %v", title, diags)
+		}
+		want := types.StringNull()
+		if title != nil {
+			want = types.StringValue(tekton.ResultContractVersion)
+		}
+		if !m.ResultContract.Equal(want) {
+			t.Errorf("title %v: result_contract = %v, want %v", title, m.ResultContract, want)
+		}
+		if got := tekton.HasResultPlumbing(getLifecycleTask(ctx, t, c, m.TaskName.ValueString())); got != (title != nil) {
+			t.Errorf("title %v: plumbing rendered = %v", title, got)
+		}
+	}
+}
+
+// Removing title from an action that had it is one in-place update that drops
+// the whole plumbing: the Task goes back to the 1.4 shape, result_contract to
+// null, and a refresh afterwards plans no further change.
+func TestFacetsActions_RemovingTitleDropsPlumbing(t *testing.T) {
+	ctx := context.Background()
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"})
+	titled := baseArgs().titled()
+	created, diags := doCreate(ctx, t, r, titled)
+	if diags.HasError() {
+		t.Fatalf("Create: %v", diags)
+	}
+	taskName := created.TaskName.ValueString()
+	assertPlumbing(t, getLifecycleTask(ctx, t, c, taskName))
+
+	prior := titled.withTask(taskName)
+	untitled := prior
+	untitled.title = nil
+	untitled.resultContract = nil
+
+	planned, replace := planAction(ctx, t, prior, untitled)
+	if len(replace) != 0 {
+		t.Errorf("removing title requires replacement: %v", replace)
+	}
+	if got := plannedString(t, planned, "result_contract"); !got.IsNull() {
+		t.Errorf("planned result_contract = %v, want null", got)
+	}
+
+	m := doUpdate(ctx, t, r, prior, untitled)
+	if !m.ResultContract.IsNull() {
+		t.Errorf("result_contract after update = %v, want null", m.ResultContract)
+	}
+	if m.TaskName.ValueString() != taskName {
+		t.Errorf("task_name changed: %v", m.TaskName)
+	}
+	assertNoPlumbing(t, getLifecycleTask(ctx, t, c, taskName))
+
+	s := contractSchema(ctx, t, r)
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: actionRaw(ctx, s, untitled)}}
+	r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", resp.Diagnostics)
+	}
+	if got := getString(ctx, t, resp.State, "result_contract"); !got.IsNull() {
+		t.Errorf("result_contract after Read = %v, want null", got)
+	}
+	if again, _ := planAction(ctx, t, untitled, untitled); !again.Equal(actionRaw(ctx, s, untitled)) {
+		diffs, _ := again.Diff(actionRaw(ctx, s, untitled))
+		t.Errorf("plan after removing title still has a diff: %v", diffs)
 	}
 }
 

@@ -12,9 +12,13 @@
 # fails the run.
 #
 # For that, the action needs a title (what Facets shows) and a snake_case name
-# (its identifier, and its key in facets.yaml actions:).
+# (its identifier, and its key in facets.yaml actions:). The title is also what
+# switches the result plumbing on: only the Task of an action with a title gets
+# FACETS_RESULT_FILE and the facets_result Task result. An action without one is
+# rendered exactly as provider 1.4 rendered it, returns nothing, and plans no
+# change on upgrade.
 #
-# Every step receives FACETS_RESULT_FILE. Write exactly one JSON object to it
+# Every step of an action with a title receives FACETS_RESULT_FILE. Write exactly one JSON object to it
 # (the attributes object, about 1 KB at most: Kubernetes splits 12 KiB per pod
 # across every container, so the budget shrinks with each step), and Tekton
 # captures it as the `facets_result` Task result. Steps share the file: a

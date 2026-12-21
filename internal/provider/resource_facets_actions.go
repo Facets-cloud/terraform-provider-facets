@@ -126,9 +126,11 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 			},
 			"title": schema.StringAttribute{
 				Description: "What Facets shows for the action, e.g. \"Scale Up\". Setting it makes `name` " +
-					"an identifier that must be snake_case. Every new action should set it: an action " +
-					"returns output only when declared in facets.yaml `actions:`, and only an action with " +
-					"a title and a snake_case name can be.",
+					"an identifier that must be snake_case, and gives the Task the result plumbing (the `" +
+					tekton.ResultName + "` result, `" + tekton.ResultFileEnvVar + "` on every step and the " +
+					"name and title annotations). Every new action should set it: an action returns output " +
+					"only when declared in facets.yaml `actions:`, and only an action with a title and a " +
+					"snake_case name can be. Without it the Task is exactly what provider 1.4 rendered.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
@@ -260,9 +262,11 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 			},
 			"result_contract": schema.StringAttribute{
 				Description: "Version of the action-result plumbing on the Task (the `" + tekton.ResultName +
-					"` result, `" + tekton.ResultFileEnvVar + "` on every step and the name annotation). " +
-					"Read records what the Task carries; a Task rendered by provider 1.4 or earlier has none, " +
-					"so its first plan with this version is a single in-place update that adds it.",
+					"` result, `" + tekton.ResultFileEnvVar + "` on every step and the name and title " +
+					"annotations): `" + tekton.ResultContractVersion + "` when `title` is set, null when it " +
+					"is not (the Task is then exactly what provider 1.4 rendered, so upgrading plans no " +
+					"change), and unknown while `title` is. Read records what the Task carries -- `\"\"` " +
+					"for only part of it -- so a Task that disagrees with its title is updated in place.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{resultContractModifier{}},
 			},
@@ -692,9 +696,12 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	// Record the result plumbing the Task actually carries: a Task rendered
-	// before it existed reads "", which plans the in-place update that adds it.
-	state.ResultContract = types.StringValue(tekton.ResultContractOf(task))
+	// Record the result plumbing the Task actually carries. Against what the
+	// title plans (resultContractModifier), a Task that disagrees with its
+	// title -- one with a title rendered by 1.4, or one without a title that
+	// still has the plumbing -- plans one in-place update; a 1.4 Task of an
+	// action without a title reads null, as planned, and plans none.
+	state.ResultContract = resultContractFromTask(task)
 	// A title edited or removed out of band shows as drift. An action without a
 	// title has nothing to compare: a stray annotation is dropped on its next
 	// update.
@@ -804,8 +811,9 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 // label is sanitized for Kubernetes and cannot round-trip a name containing a
 // space or any other rejected character. Importing a silently wrong value is
 // worse than leaving it for the operator to supply. facets_actions writes the
-// name verbatim to the facets.cloud/action-name annotation on every Task, so
-// `name` is imported from that; only a Task last rendered before that lacks it.
+// name verbatim to the facets.cloud/action-name annotation on the Task of every
+// action with a title, so `name` is imported from that; the Task of an action
+// without a title, like every Task provider 1.4 rendered, lacks it.
 func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	namespace, taskName := tektonPipelinesNamespace, req.ID
 	if idx := strings.Index(req.ID, "/"); idx >= 0 {
@@ -843,7 +851,7 @@ func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.Im
 		// the display_name label (see above).
 		Name:           importedActionName(task, types.StringNull()),
 		Title:          titleFromTask(task),
-		ResultContract: types.StringValue(tekton.ResultContractOf(task)),
+		ResultContract: resultContractFromTask(task),
 	}
 
 	fields := "namespace, task_name, facets_resource_name, cloud_action"
@@ -982,9 +990,14 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		return nil, diags
 	}
 
-	// Every step gets FACETS_RESULT_FILE, after its own sorted env so the order
-	// stays deterministic. Every step here is a user step -- this resource
-	// renders no StepAction ref, which Tekton would reject env on.
+	// An action with a title gets the result plumbing; one without gets none of
+	// it, so its Task is exactly what provider 1.4 rendered (rendersResult).
+	withResult := rendersResult(plan.Title)
+
+	// With a title, every step gets FACETS_RESULT_FILE, after its own sorted env
+	// so the order stays deterministic. Every step here is a user step -- this
+	// resource renders no StepAction ref, which Tekton would reject env on. The
+	// name is reserved on every action either way (reservedEnvDiags).
 	tektonSteps := make([]interface{}, 0, len(steps))
 	for _, s := range steps {
 		diags.Append(reservedEnvDiags(s.Name.ValueString(), actionStepEnvNames(s))...)
@@ -996,7 +1009,9 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 			diags.AddError("Invalid step", err.Error())
 			return nil, diags
 		}
-		tekton.ApplyResultEnv(built)
+		if withResult {
+			tekton.ApplyResultEnv(built)
+		}
 		tektonSteps = append(tektonSteps, built)
 	}
 
@@ -1027,20 +1042,27 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 
 	labels := metadata.LabelsAsInterface()
 
-	// Every Task carries the action's name verbatim: it is the action's
-	// identity in the control plane, what import restores `name` from
-	// losslessly, and what tells this action's own Task apart from another's
-	// when Create finds its name taken. The title rides along when set. No
-	// schema: the control plane takes it from facets.yaml.
-	annotations := tekton.ActionAnnotations(plan.Name.ValueString(), plan.Title.ValueString())
-	plan.ResultContract = types.StringValue(tekton.ResultContractVersion)
-
-	return tekton.BuildTask(tekton.TaskSpec{
+	// The Task of an action with a title carries its name verbatim and its
+	// title: the action's identity and display name in the control plane, what
+	// import restores both from losslessly, and what tells this action's own
+	// Task apart from another's when Create finds its name taken. No schema:
+	// the control plane takes it from facets.yaml.
+	//
+	// An action without a title gets neither annotation nor result. The
+	// control plane falls back to the display_name label for it, as it always
+	// has, and Create's ownership check to the same label (ActionTaskOwnedBy).
+	spec := tekton.TaskSpec{
 		TaskName:    taskName,
 		Namespace:   namespace,
 		Description: description,
 		Labels:      labels,
-		Annotations: annotations,
-		Results:     tekton.ResultSpec(),
-	}, tektonSteps, taskParams), diags
+	}
+	plan.ResultContract = types.StringNull()
+	if withResult {
+		spec.Annotations = tekton.ActionAnnotations(plan.Name.ValueString(), plan.Title.ValueString())
+		spec.Results = tekton.ResultSpec()
+		plan.ResultContract = types.StringValue(tekton.ResultContractVersion)
+	}
+
+	return tekton.BuildTask(spec, tektonSteps, taskParams), diags
 }

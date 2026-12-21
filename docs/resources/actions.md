@@ -24,7 +24,7 @@ An action's Task name is chosen **once, when the action is created**, and kept i
 
 Because the name never changes, **renaming an action — or changing `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` — is an in-place update** of the same Task and Secret, with new labels and annotation. Only `namespace` forces replacement. `task_name`, `id` and `credentials_secret` stay known in such a plan rather than showing as `(known after apply)`.
 
-Actions created by earlier provider versions keep the Task and Secret names they already have (those hashed resource name, environment and action name only): upgrading recreates nothing. The only change on upgrade is one in-place update that adds the result plumbing; see [Returning a result](#returning-a-result).
+Actions created by earlier provider versions keep the Task and Secret names they already have (those hashed resource name, environment and action name only): upgrading recreates nothing, and an action without `title` plans no change at all; see [Upgrading to 1.5.0](#upgrading-to-150).
 
 ## Why the source matters
 
@@ -139,9 +139,9 @@ Since 1.5.0 an action has two names:
 - `title` — what Facets shows, e.g. `Scale Up`. Optional.
 - `name` — the action's identifier. **When `title` is set, `name` must be snake_case**: lowercase letters, digits and underscores, starting with a letter, at most 63 characters (`^[a-z][a-z0-9_]{0,62}$`). A violation fails the plan.
 
-An action without `title` is **old style**: `name` is also what Facets shows, and it is not checked. Old-style actions keep working unchanged, including when a module is deployed to a new resource or environment, but the plan warns on create and on rename, because an old-style action cannot return a result (see below).
+An action without `title` is **old style**: `name` is also what Facets shows, and it is not checked. Its Task is rendered exactly as provider 1.4 rendered it — no result plumbing, no annotations — so old-style actions keep working unchanged, including when a module is deployed to a new resource or environment. The plan warns on create and on rename, because an old-style action cannot return a result (see below).
 
-**Every new action should set both.** Converting an existing action — `name = "Scale Up"` to `name = "scale_up"` plus `title = "Scale Up"` — is an in-place update of the same Task ([Task naming](#task-naming)); nothing is recreated.
+**Every new action should set both.** Converting an existing action — `name = "Scale Up"` to `name = "scale_up"` plus `title = "Scale Up"` — is an in-place update of the same Task ([Task naming](#task-naming)) that adds the result plumbing; nothing is recreated. Removing `title` again is an in-place update that drops the plumbing.
 
 ## Returning a result
 
@@ -181,16 +181,24 @@ resource "facets_actions" "db_status" {
 
 Only a declared action's result is collected, so a returning action needs a `title` and a snake_case `name` — `raptor module validate` checks the pair against `facets.yaml` before upload. Facets validates the result **strictly** against the output type's attributes: an extra key, a missing key, a wrong type or no result at all marks the run failed.
 
-**What the provider renders on every `facets_actions` Task**, declared or not:
+**What the provider renders on the Task of every action with a `title`**, declared in `facets.yaml` or not — and on no other Task:
 
 - the annotation `facets.cloud/action-name`, the `name` attribute exactly as written (the `display_name` label is sanitized and cannot carry it). It is the action's identity in Facets;
-- the annotation `facets.cloud/action-title`, when `title` is set;
+- the annotation `facets.cloud/action-title`, the `title`;
 - a Task result `{ name: facets_result, type: string, description: "Facets action result (JSON object)" }`;
 - `FACETS_RESULT_FILE=$(results.facets_result.path)` as the last env of every step you declare.
 
+An action without `title` gets none of it, and so cannot return a result — which it could not anyway, since only an action with a `title` can be declared in `facets.yaml` `actions:`. Facets falls back to its `display_name` label, as it always has.
+
 No schema is written to the Task. The `facets.cloud/result-schema` annotation written by pre-release builds of this feature is dropped on the next update.
 
-**Upgrading to 1.5.0:** a Task rendered by 1.4 or earlier lacks the result and env above. The computed `result_contract` attribute records what the Task carries (`v1`, or `""` without the plumbing), so **the first plan after upgrading shows one in-place update per `facets_actions` resource** that adds it. It is never a replacement, and once applied there is no further diff.
+The computed `result_contract` attribute follows `title`: it is planned as `v1` when `title` is set, null when it is not, and unknown (`known after apply`) while `title` is itself unknown at plan time — the apply then renders from the real value, so the plan and the result never disagree. Read records what the Task carries: `v1` for the whole plumbing, null for none of it, `""` for part of it. A Task that disagrees with its title therefore plans one in-place update, and one that agrees plans nothing.
+
+### Upgrading to 1.5.0
+
+**An action without `title` — every action written for 1.4 — plans no change.** 1.5.0 renders its Task exactly as 1.4 did, and its `result_contract` is planned and read as null, so the plan equals the state: no `~ update in-place`. A later update made for another reason renders the Task just as 1.4 would have.
+
+An action gets the plumbing only when its module sets `title` (and a snake_case `name`), as one in-place update of the same Task. An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
 
 **Writing the result:**
 
@@ -217,8 +225,8 @@ No schema is written to the Task. The `facets.cloud/result-schema` annotation wr
 
 **Constraints:**
 
-- `FACETS_RESULT_FILE` is reserved: a step that sets it in `env` fails validation.
-- Removing the Task result or the action-name annotation out of band shows as drift (`result_contract`), and the next apply restores them. Removing the title annotation shows as drift on `title`.
+- `FACETS_RESULT_FILE` is reserved on every action, with `title` or without: a step that sets it in `env` fails validation. Adding `title` therefore never turns a working step into a rejected one.
+- Removing the Task result or the action-name annotation out of band shows as drift (`result_contract`), and the next apply restores them. Removing the title annotation shows as drift on `title`. Plumbing added out of band to the Task of an action without `title` shows as drift too, and the next apply removes it.
 
 ## Why no StepAction
 
@@ -241,7 +249,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 
 ### Optional
 
-- `title` — what Facets shows. Setting it makes `name` an identifier that must be snake_case. Required to return a result. See [Name and title](#name-and-title).
+- `title` — what Facets shows. Setting it makes `name` an identifier that must be snake_case, and gives the Task the result plumbing. Required to return a result. Without it the Task is exactly what 1.4 rendered. See [Name and title](#name-and-title).
 - `description` — what the action does.
 - `cloud_action` — whether the action mutates cloud infrastructure. Sets the `cloud_action` label, which decides whether Facets requires `RUN_CLOUD_ACTION` rather than `RUN_ACTION`. **Set it `true` for anything changing state outside the cluster**; the default of `false` grants the weaker permission.
 - `namespace` — defaults to `tekton-pipelines`. Changing it forces replacement.
@@ -258,7 +266,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 - `id` — `<namespace>/<task_name>`.
 - `task_name` — Task name, chosen when the action is created and never changed afterwards. See [Task naming](#task-naming).
 - `credentials_secret` — name of the Secret the provider maintains for this action, `facets-action-creds-<task_name>`. The name only; never the values.
-- `result_contract` — the result plumbing the Task carries: `v1`, or `""` for a Task rendered by 1.4 or earlier. Always planned as `v1`, so such a Task gets one in-place update. See [Returning a result](#returning-a-result).
+- `result_contract` — the result plumbing on the Task. Planned as `v1` when `title` is set, null when it is not, unknown while `title` is unknown; read as `v1` (all of it), null (none) or `""` (part). See [Returning a result](#returning-a-result).
 
 ## Label sanitization
 
@@ -279,7 +287,7 @@ terraform import facets_actions.example <task-name>
 terraform import facets_actions.example tekton-pipelines/<task-name>
 ```
 
-Import is partial; `title` and `result_contract` are read back from the Task. `name` is imported from the `facets.cloud/action-name` annotation, which every `facets_actions` Task carries once it has been created or updated by this version; a Task last rendered by an earlier version may lack it, and then `name` is left to be supplied. It is deliberately never reconstructed from the `display_name` label: that label is sanitized for Kubernetes and cannot round-trip a name containing a space or any other rejected character, and importing a silently wrong value is worse than leaving it to be supplied.
+Import is partial; `title` and `result_contract` are read back from the Task. `name` is imported from the `facets.cloud/action-name` annotation, which the Task of every action with a `title` carries; the Task of an action without one, like any Task rendered by an earlier version, lacks it, and then `name` is left to be supplied. It is deliberately never reconstructed from the `display_name` label: that label is sanitized for Kubernetes and cannot round-trip a name containing a space or any other rejected character, and importing a silently wrong value is worse than leaving it to be supplied.
 
 ## Notes
 

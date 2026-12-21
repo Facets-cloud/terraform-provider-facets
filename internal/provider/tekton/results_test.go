@@ -131,6 +131,33 @@ func TestResultContractOf_StepEnv(t *testing.T) {
 	}
 }
 
+// HasResultPlumbing is true for any trace of the contract and false only for
+// the Task an action without a title renders -- what provider 1.4 rendered.
+func TestHasResultPlumbing(t *testing.T) {
+	if HasResultPlumbing(contractTask(nil, nil)) {
+		t.Error("a Task without any of it reports plumbing")
+	}
+	withEnv := contractTask(nil, nil)
+	_ = unstructured.SetNestedSlice(withEnv.Object, []interface{}{
+		map[string]interface{}{"name": "run", "env": []interface{}{
+			map[string]interface{}{"name": ResultFileEnvVar, "value": ResultFileEnvValue},
+		}},
+	}, "spec", "steps")
+	traces := map[string]*unstructured.Unstructured{
+		"full":               contractTask(ActionAnnotations("a", "A"), ResultSpec()),
+		"name annotation":    contractTask(ActionAnnotations("a", ""), nil),
+		"title annotation":   contractTask(map[string]interface{}{ActionTitleAnnotation: "A"}, nil),
+		"legacy schema":      contractTask(map[string]interface{}{legacyResultSchemaAnnotation: "{}"}, nil),
+		"result":             contractTask(nil, ResultSpec()),
+		"FACETS_RESULT_FILE": withEnv,
+	}
+	for name, task := range traces {
+		if !HasResultPlumbing(task) {
+			t.Errorf("%s: no plumbing reported", name)
+		}
+	}
+}
+
 func TestActionNameAndTitleFromTask(t *testing.T) {
 	task := contractTask(ActionAnnotations("Get DB's Status", "Get status"), ResultSpec())
 	if name, ok := ActionNameFromTask(task); !ok || name != "Get DB's Status" {

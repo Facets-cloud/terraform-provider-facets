@@ -15,28 +15,81 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// resultContractModifier plans result_contract as the current contract version
-// on every create and update. Read records what the Task actually carries, so
-// a Task rendered before the contract existed -- or an older state with no
-// value at all -- plans one in-place update that adds it. It never forces a
-// replacement.
+// rendersResult reports whether an action's Task carries the result plumbing
+// (the facets_result result, FACETS_RESULT_FILE on every step and the
+// annotations), which is exactly when title is set. An action without a title
+// cannot be declared in facets.yaml actions:, so it could never return a
+// result, and its Task stays exactly what provider 1.4 rendered: upgrading
+// plans no change for it.
+//
+// Only called with a known title: buildTask runs at apply, when every value
+// is known. The plan, where title can still be unknown, goes through
+// resultContractModifier.
+func rendersResult(title types.String) bool {
+	return !title.IsNull() && !title.IsUnknown()
+}
+
+// plannedResultContract is the result_contract a configuration's Task will
+// carry: ResultContractVersion when title is set, null when it is not, and
+// unknown while title is. An unknown title is never guessed at -- planning
+// "v1" for it would make an apply that resolves title to null return a value
+// the plan did not promise ("Provider produced inconsistent result"); unknown
+// matches whatever the apply renders.
+func plannedResultContract(title types.String) types.String {
+	switch {
+	case title.IsUnknown():
+		return types.StringUnknown()
+	case title.IsNull():
+		return types.StringNull()
+	default:
+		return types.StringValue(tekton.ResultContractVersion)
+	}
+}
+
+// resultContractFromTask is what Read and import record for a rendered Task:
+// ResultContractVersion for the whole contract, null for none of it (what an
+// action without a title renders, and every Task provider 1.4 rendered), and
+// "" for only part of it. Against the planned value that makes every Task that
+// does not match its title -- an action with a title whose Task lacks the
+// plumbing, or one without a title whose Task still has any of it -- an
+// in-place update, and leaves a Task that matches with no diff.
+func resultContractFromTask(task *unstructured.Unstructured) types.String {
+	if v := tekton.ResultContractOf(task); v != "" {
+		return types.StringValue(v)
+	}
+	if tekton.HasResultPlumbing(task) {
+		return types.StringValue("")
+	}
+	return types.StringNull()
+}
+
+// resultContractModifier plans result_contract from title (see
+// plannedResultContract). Read records what the Task actually carries, so a
+// Task that disagrees with its title plans one in-place update and a Task
+// that agrees plans none. It never forces a replacement.
 type resultContractModifier struct{}
 
 var _ planmodifier.String = resultContractModifier{}
 
 func (resultContractModifier) Description(context.Context) string {
-	return "Plans the current action-result contract version, so a Task without it is updated in place."
+	return "Plans the result contract version when title is set and null when it is not, so a Task " +
+		"that disagrees with its title is updated in place."
 }
 
 func (m resultContractModifier) MarkdownDescription(ctx context.Context) string {
 	return m.Description(ctx)
 }
 
-func (resultContractModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+func (resultContractModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
 	if req.Plan.Raw.IsNull() { // destroy
 		return
 	}
-	resp.PlanValue = types.StringValue(tekton.ResultContractVersion)
+	var title types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("title"), &title)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.PlanValue = plannedResultContract(title)
 }
 
 func reservedEnvDiags(stepName string, envNames []string) diag.Diagnostics {
