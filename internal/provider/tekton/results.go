@@ -19,8 +19,12 @@ import (
 // an action with a title can be, and the control plane validates the result
 // against that output type. The Task carries no schema.
 //
-// Every value here is matched byte-for-byte by the control plane. Do not change
-// any of them without changing it there too.
+// The control plane reads ActionNameAnnotation, ActionTitleAnnotation and
+// ResultName by these exact strings, so none of them may change without
+// changing it there too. ResultFileEnvVar is how a step finds the result
+// file and must not change either: module scripts write to it. The remaining
+// values -- ResultDescription and ResultContractVersion -- are the provider's
+// own; the control plane never reads them.
 const (
 	// ActionNameAnnotation carries the action's name exactly as configured. The
 	// display_name label cannot: label values are sanitized, which is lossy. It

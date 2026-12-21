@@ -9,9 +9,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// The contract values are matched byte-for-byte by the control plane (and the
-// name pattern by raptor), so they are pinned literally here rather than
-// compared against the constants.
+// The contract values are pinned literally here rather than compared against
+// the constants. The control plane reads the two annotation keys and
+// facets_result by these exact strings, module scripts use FACETS_RESULT_FILE,
+// and raptor checks names with the same pattern; the description and the
+// contract version are the provider's own, but changing either rewrites every
+// Task that carries them, so they are pinned too.
 func TestContract_ConstantsMatchControlPlane(t *testing.T) {
 	pinned := map[string]string{
 		ActionNameAnnotation:       "facets.cloud/action-name",
