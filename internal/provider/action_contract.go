@@ -123,7 +123,17 @@ func titleFromTask(task *unstructured.Unstructured) types.String {
 // actions: -- and must be snake_case. Unknown values are left for apply.
 func nameGateDiags(name, title types.String) diag.Diagnostics {
 	var diags diag.Diagnostics
-	if title.IsNull() || title.IsUnknown() || name.IsNull() || name.IsUnknown() {
+	if title.IsNull() || title.IsUnknown() {
+		return diags
+	}
+	// The title validator only sees configuration; a title unknown at plan can
+	// still resolve to "" at apply, which would render half the contract.
+	if title.ValueString() == "" {
+		diags.AddAttributeError(path.Root("title"), "Invalid action title",
+			"title resolved to an empty string. Leave title unset for an action without output, or give it a value.")
+		return diags
+	}
+	if name.IsNull() || name.IsUnknown() {
 		return diags
 	}
 	if !tekton.ActionNamePattern.MatchString(name.ValueString()) {

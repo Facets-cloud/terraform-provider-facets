@@ -636,3 +636,18 @@ func assertDiag(t *testing.T, resp *resource.ValidateConfigResponse, wantErr str
 	}
 	t.Errorf("expected an error containing %q, got %v", wantErr, resp.Diagnostics)
 }
+
+// A title unknown at plan can resolve to "" at apply, past the config
+// validator; the apply must fail rather than render half the contract.
+func TestNameGate_RejectsATitleThatResolvedEmpty(t *testing.T) {
+	diags := nameGateDiags(types.StringValue("scale_up"), types.StringValue(""))
+	if !diags.HasError() {
+		t.Fatal("an empty title passed the apply-time gate")
+	}
+	if nameGateDiags(types.StringValue("scale_up"), types.StringNull()).HasError() {
+		t.Fatal("a null title must stay an old-style action")
+	}
+	if nameGateDiags(types.StringValue("scale_up"), types.StringUnknown()).HasError() {
+		t.Fatal("an unknown title is left for apply")
+	}
+}
