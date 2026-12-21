@@ -61,8 +61,10 @@ const ActionNameRule = "lowercase letters, digits and underscores, starting with
 
 // ActionAnnotations returns the annotations of the Task of an action that sets
 // title: its name verbatim and its title. An action without a title gets no
-// annotations at all (see the contract above); ActionAnnotations still omits
-// an empty title rather than writing a blank one.
+// annotations at all (see the contract above), so facets_actions never calls
+// this with an empty title: it rejects one at validate and at apply. The
+// empty-title branch is defensive, for any other caller, and omits the title
+// annotation rather than writing a blank one.
 func ActionAnnotations(name, title string) map[string]interface{} {
 	a := map[string]interface{}{ActionNameAnnotation: name}
 	if title != "" {
@@ -83,8 +85,11 @@ func ResultSpec() []interface{} {
 }
 
 // ApplyResultEnv appends FACETS_RESULT_FILE to a user step, after the step's
-// own env so the order stays deterministic. A StepAction `ref` step is left
-// alone: Tekton rejects env on it ("env cannot be used with Ref").
+// own env so the order stays deterministic. The `ref` check is defensive:
+// facets_actions renders no StepAction `ref` step (only the deprecated
+// per-cloud resources do, and they never call this), but if a caller ever
+// passed one it must be left alone, since Tekton rejects env on it ("env
+// cannot be used with Ref").
 func ApplyResultEnv(step map[string]interface{}) {
 	if _, isRef := step["ref"]; isRef {
 		return
@@ -116,6 +121,10 @@ const legacyResultSchemaAnnotation = "facets.cloud/result-schema"
 // facets_result result and FACETS_RESULT_FILE on every non-ref step, and no
 // legacy result-schema annotation; "" otherwise. A Task rendered by provider
 // 1.4 or earlier, or for an action without a title, has none of it.
+//
+// Skipping `ref` steps mirrors ApplyResultEnv and is defensive in the same
+// way: a facets_actions Task has none, so on the Tasks this is called for
+// every step is checked.
 func ResultContractOf(task *unstructured.Unstructured) string {
 	annotations := task.GetAnnotations()
 	if _, ok := annotations[ActionNameAnnotation]; !ok {
