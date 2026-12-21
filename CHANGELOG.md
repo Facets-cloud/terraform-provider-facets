@@ -69,11 +69,11 @@ An environment that applied a 1.5.0 pre-release, which put the plumbing on every
 2. Tag `v1.5.0`, and make sure the release reaches the provider mirror the control plane's Terraform runners install from.
 3. Merge and release raptor #733. From then on `raptor module validate` makes a module that declares `facets.yaml` `actions:` require `facets >= 1.5.0`, which only resolves once step 2 is done.
 
-**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
+**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A selective release of a module without a `>= 1.5.0` pin keeps the saved 1.4.x lock until the next full release, which is harmless for actions without `title`. A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
+
+**Rolling back to 1.4.0** is a no-op for actions without `title`; a module with a titled action then fails with `Unsupported argument "title"`, so roll back the module too.
 
 ## [1.4.0] - 2026-12-10
-
-Covers 1.3.0 and 1.4.0.
 
 ### Added
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
@@ -88,6 +88,12 @@ Covers 1.3.0 and 1.4.0.
   - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped ID or halves of different pairs by checking each Task's labels.
   - **`facets_actions` and `facets_tekton_action_kubernetes` now reject `facets.cloud/release-type` in `labels`** at plan time, compared after sanitization, and the label builder drops it from custom labels as well. A configuration setting it no longer plans; the label meant nothing before the control plane began selecting on it. `facets_tekton_action_aws` has no `labels`.
 
+### Compatibility
+Additive. `facets_actions`, `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the `facets.cloud/release-type` guard above, which only rejects a label the control plane never read before.
+
+## [1.3.0] - 2026-09-07
+
+### Added
 - **`facets_actions`** — one action resource for every cloud, replacing the need for a separate resource type per provider.
 
   **Credentials never reach the rendered Task.** Whatever supplies them, the provider writes them to a Kubernetes Secret and attaches it to every step with `envFrom`, so the Task carries only a `secretRef`. Two sources, in precedence order: the `credentials` map on the resource, which a module fills from its own `cloud_account` input, and variables prefixed `FACETS_ACTION_CRED_` in the provider's own environment.
