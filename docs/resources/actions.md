@@ -80,7 +80,7 @@ The provider does not interpret them. AWS static keys, an assumed-role session, 
 
 Names must be valid C identifiers — letters, digits and underscore, not starting with a digit. Kubernetes injects Secret keys verbatim as variable names and silently skips anything else, reporting it only as a pod event, so the provider rejects such names at apply time instead.
 
-Credentials are scoped to an environment, so every action in one environment shares a single Secret. One credential, one rotation.
+Credentials are scoped to the action: each action's Secret holds exactly the keys its own module supplied, so two actions in one environment can use different accounts, and rotating one never touches the other.
 
 ## Rotation
 
@@ -296,5 +296,5 @@ Import is partial; `title` and `result_contract` are read back from the Task. `n
 
 ## Notes
 
-- **The credentials Secret outlives individual actions.** It is shared across an environment, so deleting one action does not remove it. It is reclaimed with the environment.
-- **One credential set per environment.** If actions in a single environment need credentials for two different accounts, they cannot both come from one runner environment today.
+- **The credentials Secret belongs to one action.** It is named after the action's Task (`facets-action-creds-<task_name>`), holds only what that action's module supplied, and is deleted with the action. Nothing is shared across an environment.
+- **One credential set per action.** Actions in a single environment can use different accounts, each from its own module's `cloud_account`. Under source 2 (the provider's environment) every action in a runner environment sees the same `FACETS_ACTION_CRED_*` variables, so two accounts cannot come from one runner environment that way.
