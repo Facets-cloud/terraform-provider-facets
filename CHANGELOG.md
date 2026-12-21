@@ -69,7 +69,7 @@ An environment that applied a 1.5.0 pre-release, which put the plumbing on every
 2. Tag `v1.5.0`, and make sure the release reaches the provider mirror the control plane's Terraform runners install from.
 3. Merge and release raptor #733. From then on `raptor module validate` makes a module that declares `facets.yaml` `actions:` require `facets >= 1.5.0`, which only resolves once step 2 is done.
 
-**Run a full release before a selective one.** A selective release reuses the environment's saved `.terraform.lock.hcl`. If that lock still pins a 1.4.x `facets` provider, a selective release of a module that requires `facets >= 1.5.0` fails `terraform init` ("locked provider … does not match configured version constraint") until the environment's next full release refreshes the lock. Run one full release of the environment first; selective releases work after that.
+**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
 
 ## [1.4.0] - 2026-12-10
 

@@ -202,7 +202,7 @@ An action gets the plumbing only when its module sets `title` (and a snake_case 
 
 **Release order:** deploy the control plane that reads the result contract (control-plane #3464) first, then publish provider 1.5.0 and make sure it reaches the provider mirror the Terraform runners install from, and only then release the raptor that makes a module declaring `actions:` require `facets >= 1.5.0` (raptor #733).
 
-**Run a full release before a selective one.** A selective release reuses the environment's saved `.terraform.lock.hcl`. While that lock still pins a 1.4.x `facets` provider, a selective release of a module that requires `facets >= 1.5.0` fails `terraform init` ("locked provider … does not match configured version constraint"). The environment's next full release refreshes the lock; after that, selective releases work.
+**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
 
 **Writing the result:**
 
