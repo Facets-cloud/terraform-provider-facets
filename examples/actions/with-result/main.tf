@@ -18,12 +18,12 @@
 # rendered exactly as provider 1.4 rendered it, returns nothing, and plans no
 # change on upgrade.
 #
-# Every step of an action with a title receives FACETS_RESULT_FILE. Write exactly one JSON object to it
-# (the attributes object, about 1 KB at most: Kubernetes splits 12 KiB per pod
-# across every container, so the budget shrinks with each step), and Tekton
-# captures it as the `facets_result` Task result. Steps share the file: a
-# later step's `>` replaces an earlier step's output, so a later step should
-# merge instead:
+# Every step of an action with a title receives FACETS_RESULT_FILE. Write
+# exactly one JSON object to it (the attributes object, about 1 KB at most:
+# Kubernetes splits 12 KiB per pod across every container, so the budget
+# shrinks with each step), and Tekton captures it as the `facets_result` Task
+# result. Steps share the file: a later step's `>` replaces an earlier step's
+# output, so a later step should merge instead:
 #   jq --arg v "$V" '. + {key: $v}' "$FACETS_RESULT_FILE" > /tmp/result.json
 #   mv /tmp/result.json "$FACETS_RESULT_FILE"
 
