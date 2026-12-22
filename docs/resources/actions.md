@@ -234,7 +234,7 @@ An action gets the plumbing only when its module sets `title` (and a snake_case 
 
 **Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A selective release of a module without a `>= 1.5.0` pin keeps the saved 1.4.x lock until the next full release, which is harmless for actions without `title`. A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
 
-**Rolling back to 1.4.0** is a no-op for actions without `title`; a module with a titled action then fails with `Unsupported argument "title"`, so roll back the module too.
+**Rolling back to 1.4.0** is a no-op for an action without `title` that 1.4 created, as long as its `name`, `facets_resource_name` and `facets_environment.unique_name` have not changed since. An action created on 1.5.0, or one that changed any of those three on 1.5.0, has a Task name 1.4 cannot work out: 1.4 derives the name again on every update and ignores `task_name` in state. It still refreshes and destroys such an action, but its next update fails with `failed to get current resource … not found` until the provider is back on 1.5.0. A module with a titled action fails on 1.4 with `Unsupported argument "title"`, so roll back the module too.
 
 ## Why no StepAction
 
