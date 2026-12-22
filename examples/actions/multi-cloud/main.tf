@@ -26,7 +26,7 @@ locals {
 }
 
 resource "facets_actions" "stop_rds" {
-  name         = "Stop Database"
+  name         = "Stop RDS Instance"
   description  = "Stops the RDS instance outside business hours"
   cloud_action = true
 
@@ -53,7 +53,7 @@ resource "facets_actions" "stop_rds" {
 }
 
 resource "facets_actions" "stop_flexible_server" {
-  name         = "Stop Database"
+  name         = "Stop Flexible Server"
   description  = "Stops the PostgreSQL Flexible Server outside business hours"
   cloud_action = true
 
