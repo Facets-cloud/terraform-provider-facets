@@ -228,6 +228,8 @@ The computed `result_contract` attribute follows `title`: it is planned as `v1` 
 
 **An action without `title` — every action written for 1.4 — plans no change.** 1.5.0 renders its Task exactly as 1.4 did, and its `result_contract` is planned and read as null, so the plan equals the state: no `~ update in-place`. A later update made for another reason renders the Task just as 1.4 would have.
 
+The one exception is a step that already sets an `env` variable named `FACETS_RESULT_FILE`. The name is now reserved on every action, with `title` or without, so such a module fails validation ("Reserved environment variable") until it renames the variable.
+
 An action gets the plumbing only when its module sets `title` (and a snake_case `name`), as one in-place update of the same Task. An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
 
 **Release order:** deploy the control plane that reads the result contract (control-plane #3464) first, then publish provider 1.5.0 and make sure it reaches the provider mirror the Terraform runners install from, and only then release the raptor that makes a module declaring `actions:` require `facets >= 1.5.0` (raptor #733).

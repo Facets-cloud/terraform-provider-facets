@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Compatibility
 **Upgrading plans no change for existing actions.** Every `facets_actions` written for 1.4 has no `title`, and a 1.5.0 plan for it equals its state: no `~ update in-place`, no replacement, Task and Secret names untouched. A later update made for another reason renders its Task just as 1.4 would have, because 1.5.0 renders an action without `title` exactly as 1.4 did.
 
+The one exception is a step that already sets an `env` variable named `FACETS_RESULT_FILE`. The name is now reserved on every action, with `title` or without, so such a module fails validation ("Reserved environment variable") until it renames the variable.
+
 The first change comes only when a module sets `title` on an action (and, with it, a snake_case `name`): one in-place update of the same Task, which adds the result plumbing. Removing `title` again is one in-place update that drops it. `facets_tekton_action_aws`, `facets_tekton_action_kubernetes` and `facets_scale_actions` are unchanged.
 
 An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
