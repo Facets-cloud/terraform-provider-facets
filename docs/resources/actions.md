@@ -12,14 +12,14 @@ Cloud credentials are never configured on the provider and never appear in the r
 credential source  ──►  provider  ──►  Secret  ──►  envFrom  ──►  step env
 ```
 
-The Task carries only a `secretRef`, so no credential is readable by anyone with `kubectl` on the namespace. Whether the value also stays out of **Terraform state** depends on which of the three sources below supplies it.
+The Task carries only a `secretRef`, so no credential is readable by anyone with `kubectl` on the namespace. Whether the value also stays out of **Terraform state** depends on which of the two sources below supplies it.
 
 ## Task naming
 
 An action's Task name is chosen **once, when the action is created**, and kept in state (`task_name`) from then on:
 
 - It is the MD5 of the resource **kind**, resource name, environment unique name and action name, so names are unique per environment + kind + resource + action. `postgres/main` and `redis/main` can each declare a `Restart` action without colliding.
-- If a Task of that name already exists and belongs to **another** action (its `resource_kind`, `resource_name` and `environment_unique_name` labels or its `facets.cloud/action-name` annotation differ), it is left untouched and the next name is tried: `<hash>-2`, `<hash>-3`, … up to `<hash>-20`, after which the apply fails with the names it found taken. A Task that is this action's own — left behind by an apply whose state was never saved — is adopted and updated in place, so apply retries are safe.
+- If a Task of that name already exists and belongs to **another** action (its `resource_kind`, `resource_name` or `environment_unique_name` label differs, or its name does: the `facets.cloud/action-name` annotation, or the `display_name` label on a Task without the annotation), it is left untouched and the next name is tried: `<hash>-2`, `<hash>-3`, … up to `<hash>-20`, after which the apply fails with the names it found taken. A Task that is this action's own — left behind by an apply whose state was never saved — is adopted and updated in place, so apply retries are safe.
 - The credentials Secret is named after the Task (`facets-action-creds-<task_name>`), so it follows whichever name was chosen. On create the Task is claimed first and the Secret written after, so credentials are never written into a Secret belonging to another action's Task; if the Secret cannot be written, a Task the apply just created is removed again.
 
 Because the name never changes, **renaming an action — or changing `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` — is an in-place update** of the same Task and Secret, with new labels and annotation. Only `namespace` forces replacement. `task_name`, `id` and `credentials_secret` stay known in such a plan rather than showing as `(known after apply)`. Renaming an action that returns a result does start a new result history, though; see [Returning a result](#returning-a-result).
