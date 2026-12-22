@@ -27,10 +27,11 @@ import (
 )
 
 var (
-	_ resource.Resource                = &FacetsActionsResource{}
-	_ resource.ResourceWithConfigure   = &FacetsActionsResource{}
-	_ resource.ResourceWithImportState = &FacetsActionsResource{}
-	_ resource.ResourceWithModifyPlan  = &FacetsActionsResource{}
+	_ resource.Resource                   = &FacetsActionsResource{}
+	_ resource.ResourceWithConfigure      = &FacetsActionsResource{}
+	_ resource.ResourceWithImportState    = &FacetsActionsResource{}
+	_ resource.ResourceWithModifyPlan     = &FacetsActionsResource{}
+	_ resource.ResourceWithValidateConfig = &FacetsActionsResource{}
 )
 
 var actionTaskGVR = k8sschema.GroupVersionResource{Group: "tekton.dev", Version: "v1beta1", Resource: "tasks"}
@@ -87,6 +88,8 @@ type FacetsActionsResourceModel struct {
 	TaskName           types.String `tfsdk:"task_name"`
 	Credentials        types.Map    `tfsdk:"credentials"`
 	CredentialsSecret  types.String `tfsdk:"credentials_secret"`
+	Title              types.String `tfsdk:"title"`
+	ResultContract     types.String `tfsdk:"result_contract"`
 }
 
 func (r *FacetsActionsResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -105,10 +108,30 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 			"id": schema.StringAttribute{
 				Description: "Resource identifier, in the form <namespace>/<task_name>",
 				Computed:    true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"name": schema.StringAttribute{
-				Description: "Display name of the action, as shown in Facets",
-				Required:    true,
+				Description: "The action's name. With `title` set it is the action's identifier: " +
+					"snake_case (" + tekton.ActionNameRule + "), and the key the action is declared " +
+					"under in facets.yaml `actions:` to return output. Without `title` (actions written " +
+					"before it existed) it is also what Facets shows, and is not checked. Renaming is an " +
+					"in-place update.",
+				Required: true,
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+					stringvalidator.LengthAtMost(253),
+				},
+			},
+			"title": schema.StringAttribute{
+				Description: "What Facets shows for the action, e.g. \"Scale Up\". Setting it makes `name` " +
+					"an identifier that must be snake_case, and gives the Task the result plumbing (the `" +
+					tekton.ResultName + "` result, `" + tekton.ResultFileEnvVar + "` on every step and the " +
+					"name and title annotations). Every new action should set it: an action returns output " +
+					"only when declared in facets.yaml `actions:`, and only an action with a title and a " +
+					"snake_case name can be. Without it the Task is exactly what provider 1.4 rendered.",
+				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 					stringvalidator.LengthAtMost(253),
@@ -202,8 +225,14 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 				},
 			},
 			"task_name": schema.StringAttribute{
-				Description: "Generated Task name: a hash of resource name, environment and action name",
-				Computed:    true,
+				Description: "Name of the Task, chosen when the action is created and never changed " +
+					"afterwards: a hash of resource kind, resource name, environment and action name, with " +
+					"a numeric suffix if another action already holds that name. Renaming the action, or " +
+					"changing its resource or environment, updates this same Task in place.",
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"credentials": schema.MapAttribute{
 				Description: "Cloud credentials as name => value, which the provider writes to a " +
@@ -223,9 +252,23 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 				ElementType: types.StringType,
 			},
 			"credentials_secret": schema.StringAttribute{
-				Description: "Name of the Secret the provider maintains for this environment and " +
-					"attaches to every step. The name only -- never the credential values.",
+				Description: "Name of the Secret the provider maintains for this action and " +
+					"attaches to every step, derived from task_name. The name only -- never the " +
+					"credential values.",
 				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"result_contract": schema.StringAttribute{
+				Description: "Version of the action-result plumbing on the Task (the `" + tekton.ResultName +
+					"` result, `" + tekton.ResultFileEnvVar + "` on every step and the name and title " +
+					"annotations): `" + tekton.ResultContractVersion + "` when `title` is set, null when it " +
+					"is not (the Task is then exactly what provider 1.4 rendered, so upgrading plans no " +
+					"change), and unknown while `title` is. Read records what the Task carries -- `\"\"` " +
+					"for only part of it -- so a Task that disagrees with its title is updated in place.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{resultContractModifier{}},
 			},
 		},
 	}
@@ -341,49 +384,149 @@ func resolveCredentials(ctx context.Context, declared types.Map, fromEnv func() 
 // object made them overwrite each other's keys with no error, and left the
 // Secret with no owner to delete it.
 //
-// taskName is already a hash of resource name, environment and action name, so
-// the result is unique within the namespace that every project on a control
-// plane shares.
+// Task names are unique within the namespace that every project on a control
+// plane shares -- Create never takes a name another action holds -- so the
+// Secret name is too.
 func credentialsSecretName(taskName string) string {
 	return fmt.Sprintf("%s-%s", credentialsSecretPrefix, taskName)
 }
 
-// ModifyPlan forces an update when the derived Secret name in state no longer
-// matches what the current derivation produces.
+// actionIdentity is what identifies an action: the inputs to its Task name
+// when it is created, and what decides whether an existing Task is its own.
+type actionIdentity struct {
+	Kind, ResourceName, EnvName, Name string
+}
+
+// identityOf reads an action's identity from a model. known is false when any
+// part of it is not yet known (a plan with unknown values).
+func identityOf(ctx context.Context, m *FacetsActionsResourceModel) (id actionIdentity, known bool, diags diag.Diagnostics) {
+	if m.FacetsEnvironment.IsUnknown() || m.FacetsResource.IsUnknown() ||
+		m.FacetsResourceName.IsUnknown() || m.Name.IsUnknown() {
+		return actionIdentity{}, false, diags
+	}
+	var env tekton.FacetsEnvironmentModel
+	if !m.FacetsEnvironment.IsNull() {
+		diags.Append(m.FacetsEnvironment.As(ctx, &env, basetypes.ObjectAsOptions{})...)
+	}
+	var res tekton.FacetsResourceModel
+	if !m.FacetsResource.IsNull() {
+		diags.Append(m.FacetsResource.As(ctx, &res, basetypes.ObjectAsOptions{})...)
+	}
+	if diags.HasError() || env.UniqueName.IsUnknown() || res.Kind.IsUnknown() {
+		return actionIdentity{}, false, diags
+	}
+	return actionIdentity{
+		Kind:         res.Kind.ValueString(),
+		ResourceName: m.FacetsResourceName.ValueString(),
+		EnvName:      env.UniqueName.ValueString(),
+		Name:         m.Name.ValueString(),
+	}, true, diags
+}
+
+// existingTaskName returns the name of the Task an action already manages.
 //
-// credentials_secret is Computed, and a Computed value drifting cannot by itself
-// produce a diff: Terraform compares configuration against state, so a
-// provider-controlled value that changes during refresh is simply recorded.
-// Correcting it in Read is therefore worse than doing nothing -- it repairs
-// state while leaving the Task still referencing the old Secret, and removes the
-// only signal that anything needs re-rendering.
+// That is task_name from state, always. The name is chosen once, in Create,
+// and never derived again: deriving it from the current name, resource and
+// environment is what made renaming an action fail (Update looked for a Task
+// under the new name) and would rename every existing Task whenever the
+// formula changed.
 //
-// The name used to hash facets_environment.unique_name, so every action in an
-// environment shared one object. Actions deployed under that scheme have to be
-// re-rendered against their own Secret, and this is what puts them in the plan.
-func (r *FacetsActionsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// Nothing to migrate on create (no prior state) or destroy (no plan).
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return
+// State without a task_name predates it being recorded. Its Task was named by
+// the original formula (tekton.GenerateNames) from the identity in state, which
+// is reproduced here so the action keeps its Task rather than being recreated.
+// known is false when the name cannot be derived: the identity is unknown, or
+// the state lacks part of it (hashing a blank name, resource or environment
+// would only name a Task that was never created). The planned identity never
+// fills the gap: a name derived from it is a guess, and Update would fail on a
+// Task that is not there. Update claims a Task instead, which looks under the
+// original formula first.
+func existingTaskName(ctx context.Context, state *FacetsActionsResourceModel) (name string, known bool, diags diag.Diagnostics) {
+	if !state.TaskName.IsUnknown() && state.TaskName.ValueString() != "" {
+		return state.TaskName.ValueString(), true, diags
 	}
 
-	var state, plan FacetsActionsResourceModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	id, known, diags := identityOf(ctx, state)
+	if !known || diags.HasError() {
+		return "", false, diags
+	}
+	if id.Name == "" || id.ResourceName == "" || id.EnvName == "" {
+		return "", false, diags
+	}
+	return tekton.GenerateNames(id.ResourceName, id.EnvName, id.Name).TaskName, true, diags
+}
+
+// ModifyPlan keeps the planned task_name, id and credentials_secret exactly
+// what Update will write, for an action that already exists.
+//
+// task_name never changes after creation (see existingTaskName), and
+// UseStateForUnknown already carries it into the plan. What remains are two
+// migrations, each of which has to appear in the plan because a Computed value
+// drifting cannot by itself produce a diff: Terraform compares configuration
+// against state, so a provider-controlled value that changes during refresh is
+// simply recorded.
+//
+// The credentials Secret name used to hash facets_environment.unique_name, so
+// every action in an environment shared one object. Actions deployed under that
+// scheme have to be re-rendered against their own Secret, and this is what puts
+// them in the plan. Correcting it in Read would be worse than doing nothing: it
+// would repair state while leaving the Task still referencing the old Secret.
+//
+// State with no task_name at all gets the name its Task was created under.
+func (r *FacetsActionsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() { // destroy
+		return
+	}
+	var plan FacetsActionsResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	if state.TaskName.IsNull() || state.TaskName.ValueString() == "" {
+	// Nothing to migrate on create, but an action without a title is told how
+	// to become one that can return output.
+	if req.State.Raw.IsNull() {
+		if plan.Title.IsNull() && !plan.Name.IsUnknown() {
+			resp.Diagnostics.Append(oldStyleWarning(plan.Name.ValueString())...)
+		}
 		return
 	}
 
-	expected := credentialsSecretName(state.TaskName.ValueString())
-	if state.CredentialsSecret.ValueString() == expected {
+	var state FacetsActionsResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.Title.IsNull() && !plan.Name.IsUnknown() && !plan.Name.Equal(state.Name) {
+		resp.Diagnostics.Append(oldStyleWarning(plan.Name.ValueString())...)
+	}
+
+	// A namespace change replaces the resource, and the replacement is planned
+	// as a create, which chooses its own name.
+	if !plan.Namespace.Equal(state.Namespace) {
 		return
 	}
 
-	plan.CredentialsSecret = types.StringValue(expected)
+	taskName, known, diags := existingTaskName(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	want := FacetsActionsResourceModel{
+		TaskName:          types.StringUnknown(),
+		ID:                types.StringUnknown(),
+		CredentialsSecret: types.StringUnknown(),
+	}
+	if known {
+		want.TaskName = types.StringValue(taskName)
+		want.ID = types.StringValue(namespaceOrDefault(state.Namespace) + "/" + taskName)
+		want.CredentialsSecret = types.StringValue(credentialsSecretName(taskName))
+	}
+	if plan.TaskName.Equal(want.TaskName) && plan.ID.Equal(want.ID) && plan.CredentialsSecret.Equal(want.CredentialsSecret) {
+		return
+	}
+
+	plan.TaskName, plan.ID, plan.CredentialsSecret = want.TaskName, want.ID, want.CredentialsSecret
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
@@ -400,26 +543,125 @@ func (r *FacetsActionsResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	task, diags := r.buildTask(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(r.claimTaskAndCredentials(ctx, ops, &plan)...)
 	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Credentials first: a Task whose steps reference a Secret that does not
-	// exist yet starts and fails at the pod, which is a much worse signal than a
-	// failed apply.
-	resp.Diagnostics.Append(r.reconcileCredentials(ctx, ops, &plan, false)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	if err := ops.CreateResource(ctx, task, actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
-		resp.Diagnostics.AddError("Error creating Task", err.Error())
 		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+// claimTaskAndCredentials gives an action that has no Task yet its Task and
+// its credentials Secret, and records their names on the model. Create uses
+// it, and so does Update for state that cannot say which Task the action has.
+func (r *FacetsActionsResource) claimTaskAndCredentials(
+	ctx context.Context, ops *tekton.ResourceOperations, plan *FacetsActionsResourceModel,
+) diag.Diagnostics {
+	// The Task comes first, because it is what decides the name -- and so the
+	// Secret's name. Writing the Secret before the name is claimed could put
+	// this action's credentials into a Secret another action owns.
+	outcome, diags := r.claimTask(ctx, ops, plan)
+	if diags.HasError() {
+		return diags
+	}
+
+	credDiags := r.reconcileCredentials(ctx, ops, plan, false)
+	diags.Append(credDiags...)
+	if credDiags.HasError() {
+		// A Task whose steps reference a Secret that does not exist starts and
+		// fails at the pod, so a Task this apply created is removed again. One it
+		// adopted was already there and stays; either way the next apply adopts
+		// whatever remains and retries the Secret.
+		if outcome == tekton.ClaimCreated {
+			ns := namespaceOrDefault(plan.Namespace)
+			if err := ops.DeleteResource(ctx, ns, plan.TaskName.ValueString(),
+				actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
+				diags.AddWarning("Task not rolled back",
+					fmt.Sprintf("Could not remove Task %s/%s after the credentials Secret failed: %s. "+
+						"The next apply adopts it.", ns, plan.TaskName.ValueString(), err))
+			}
+		}
+	}
+	return diags
+}
+
+// claimTask creates the action's Task under a name no other action holds, and
+// records that name on the model.
+//
+// A Task provider 1.4 or earlier created for this action, under the original
+// name formula (tekton.GenerateNames), is adopted first. With state, an
+// upgraded action keeps that name (see existingTaskName); without it -- after
+// terraform state rm or a state reset -- nothing else would find the Task, and
+// Create would leave it behind as a second, stale copy of the action that the
+// control plane lists next to the new one. Only a facets_actions Task of this
+// action's identity qualifies (tekton.IsFacetsActionsTask), never one a
+// deprecated or scale-action resource holds under the same name.
+//
+// Otherwise the first candidate is a hash of the action's identity
+// (tekton.GenerateActionTaskName). A Task already under that name is adopted
+// if it is this action's own -- left by an apply whose state was never saved --
+// which keeps apply retries safe. If it belongs to a different action the next
+// candidate is tried, "<hash>-2" and so on, rather than overwriting it.
+func (r *FacetsActionsResource) claimTask(
+	ctx context.Context, ops *tekton.ResourceOperations, plan *FacetsActionsResourceModel,
+) (tekton.ClaimOutcome, diag.Diagnostics) {
+	id, known, diags := identityOf(ctx, plan)
+	if diags.HasError() {
+		return tekton.ClaimTaken, diags
+	}
+	if !known {
+		diags.AddError("Unknown action identity",
+			"name, facets_resource_name, facets_resource.kind and facets_environment.unique_name must be known to create the action.")
+		return tekton.ClaimTaken, diags
+	}
+
+	owns := func(existing *unstructured.Unstructured) bool {
+		return tekton.ActionTaskOwnedBy(existing, id.Kind, id.ResourceName, id.EnvName, id.Name)
+	}
+
+	legacy, buildDiags := r.buildTask(ctx, plan, tekton.GenerateNames(id.ResourceName, id.EnvName, id.Name).TaskName)
+	diags.Append(buildDiags...)
+	if diags.HasError() {
+		return tekton.ClaimTaken, diags
+	}
+	adopted, err := ops.AdoptExisting(ctx, legacy, actionTaskGVR, func(existing *unstructured.Unstructured) bool {
+		return owns(existing) && tekton.IsFacetsActionsTask(existing)
+	})
+	if err != nil {
+		diags.AddError("Error adopting Task", err.Error())
+		return tekton.ClaimTaken, diags
+	}
+	if adopted {
+		return tekton.ClaimAdopted, diags
+	}
+
+	base := tekton.GenerateActionTaskName(id.Kind, id.ResourceName, id.EnvName, id.Name)
+	taken := make([]string, 0, tekton.MaxActionTaskNameAttempts)
+	for attempt := 1; attempt <= tekton.MaxActionTaskNameAttempts; attempt++ {
+		name := tekton.ActionTaskNameCandidate(base, attempt)
+		task, buildDiags := r.buildTask(ctx, plan, name)
+		diags.Append(buildDiags...)
+		if diags.HasError() {
+			return tekton.ClaimTaken, diags
+		}
+
+		outcome, err := ops.CreateOrAdopt(ctx, task, actionTaskGVR, owns)
+		if err != nil {
+			diags.AddError("Error creating Task", err.Error())
+			return tekton.ClaimTaken, diags
+		}
+		if outcome != tekton.ClaimTaken {
+			return outcome, diags
+		}
+		taken = append(taken, name)
+	}
+
+	diags.AddError("No free Task name",
+		fmt.Sprintf("Every candidate Task name in namespace %s already belongs to another action: %s. "+
+			"An action is identified by its resource kind, resource name, environment and name; "+
+			"delete the stale Tasks or rename the action.",
+			namespaceOrDefault(plan.Namespace), strings.Join(taken, ", ")))
+	return tekton.ClaimTaken, diags
 }
 
 func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -437,8 +679,31 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 
 	ns := namespaceOrDefault(state.Namespace)
 
-	if _, err := client.Resource(actionTaskGVR).Namespace(ns).
-		Get(ctx, state.TaskName.ValueString(), metav1.GetOptions{}); err != nil {
+	// Recording the name of a Task the state predates recording is not drift:
+	// it is the Task this action has always managed.
+	taskName, known, diags := existingTaskName(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !known {
+		// A warning, and the state is kept as it is. An error would fail every
+		// plan, a destroy included, so the action could never be removed.
+		// Dropping it from state would let a destroy finish without Delete ever
+		// running, and with it the "Task not deleted" warning. Kept, the action
+		// goes where it was headed: Delete warns, and Update claims a Task for
+		// it as Create would.
+		resp.Diagnostics.Append(unknownTaskNameWarning(&state)...)
+		return
+	}
+	if state.TaskName.ValueString() != taskName {
+		state.TaskName = types.StringValue(taskName)
+		state.ID = types.StringValue(ns + "/" + taskName)
+	}
+
+	task, err := client.Resource(actionTaskGVR).Namespace(ns).
+		Get(ctx, taskName, metav1.GetOptions{})
+	if err != nil {
 		// Only a genuine NotFound means it is gone. A transient failure -- 503,
 		// Forbidden, timeout -- must retain state, or the next apply tries to
 		// recreate an object that is still there.
@@ -447,8 +712,21 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 			return
 		}
 		resp.Diagnostics.AddError("Error reading Task",
-			fmt.Sprintf("Could not read Task %s/%s: %s", ns, state.TaskName.ValueString(), err))
+			fmt.Sprintf("Could not read Task %s/%s: %s", ns, taskName, err))
 		return
+	}
+
+	// Record the result plumbing the Task actually carries. Against what the
+	// title plans (resultContractModifier), a Task that disagrees with its
+	// title -- one with a title rendered by 1.4, or one without a title that
+	// still has the plumbing -- plans one in-place update; a 1.4 Task of an
+	// action without a title reads null, as planned, and plans none.
+	state.ResultContract = resultContractFromTask(task)
+	// A title edited or removed out of band shows as drift. An action without a
+	// title has nothing to compare: a stray annotation is dropped on its next
+	// update.
+	if !state.Title.IsNull() {
+		state.Title = titleFromTask(task)
 	}
 
 	// Credentials live outside Terraform, so no attribute changes when they
@@ -460,6 +738,14 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
+// Update renders the action onto the Task it already manages. Every argument
+// but namespace updates in place, including the name, resource and environment
+// that the Task name was derived from at creation: the Task keeps its name and
+// takes the new labels and annotation.
+//
+// The one exception is state that cannot say which Task that is: no task_name,
+// and not enough identity to derive one. The action then claims a Task as
+// Create does, rather than fail every apply.
 func (r *FacetsActionsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state FacetsActionsResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -474,12 +760,33 @@ func (r *FacetsActionsResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	task, diags := r.buildTask(ctx, &plan)
+	taskName, known, diags := existingTaskName(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !known {
+		// The state cannot say which Task the action has (see Read), so there is
+		// none to update. The plan left task_name unknown (ModifyPlan), and the
+		// action claims one the way Create does: its own Task is adopted if the
+		// planned identity finds it, and a new one is created otherwise.
+		resp.Diagnostics.Append(r.claimTaskAndCredentials(ctx, ops, &plan)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		return
+	}
+
+	task, diags := r.buildTask(ctx, &plan, taskName)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
+	// Credentials first: the name is already this action's, so its Secret is
+	// too, and a Task whose steps reference a Secret that does not exist yet
+	// starts and fails at the pod -- a much worse signal than a failed apply.
 	resp.Diagnostics.Append(r.reconcileCredentials(ctx, ops, &plan, false)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -507,12 +814,22 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	ns := namespaceOrDefault(state.Namespace)
+	taskName, known, diags := existingTaskName(ctx, &state)
+	resp.Diagnostics.Append(diags...)
 
 	// Both objects belong to this action alone, so both go. Attempted
 	// best-effort: a failure on one must not leave the other behind, and both
 	// deletes are idempotent on NotFound so retries are safe.
-	taskErr := ops.DeleteResource(ctx, ns, state.TaskName.ValueString(),
-		actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource)
+	var taskErr error
+	if known && taskName != "" {
+		taskErr = ops.DeleteResource(ctx, ns, taskName,
+			actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource)
+	} else {
+		// Not an error: the resource is leaving state either way, and failing
+		// would only block the destroy. But a Task left behind still shows in
+		// Facets as an action, so say so rather than skip it silently.
+		resp.Diagnostics.Append(orphanedTaskWarning(ctx, &state, ns)...)
+	}
 	secretErr := ops.DeleteCredentialsSecret(ctx, ns, state.CredentialsSecret.ValueString())
 
 	if taskErr != nil {
@@ -525,12 +842,46 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 }
 
+// unknownTaskNameWarning reports that Read could not tell which Task the action
+// has, and so refreshed nothing.
+func unknownTaskNameWarning(state *FacetsActionsResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	diags.AddWarning("Unknown Task name",
+		fmt.Sprintf("The state of facets_actions %q (facets_resource_name %q) records no task_name and not "+
+			"enough of the action's identity to derive one, so its Task was not refreshed. The next apply "+
+			"claims a Task for it as a create would, adopting the action's own if it finds it. A destroy "+
+			"removes the action from state without deleting a Task.",
+			state.Name.ValueString(), state.FacetsResourceName.ValueString()))
+	return diags
+}
+
+// orphanedTaskWarning reports that Delete could not tell which Task the action
+// had, naming the action as far as its state allows.
+func orphanedTaskWarning(ctx context.Context, state *FacetsActionsResourceModel, ns string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var env tekton.FacetsEnvironmentModel
+	if !state.FacetsEnvironment.IsNull() && !state.FacetsEnvironment.IsUnknown() {
+		_ = state.FacetsEnvironment.As(ctx, &env, basetypes.ObjectAsOptions{})
+	}
+	diags.AddWarning("Task not deleted",
+		fmt.Sprintf("facets_actions %q (facets_resource_name %q, environment %q, namespace %s) was removed "+
+			"from state, but its state records no task_name and not enough of the action's identity to "+
+			"derive one, so its Task was not deleted. If it has one, the Task is still in the cluster and "+
+			"Facets still lists it as an action: find it with `kubectl get tasks -n %s --show-labels` "+
+			"(labels resource_name, display_name, environment_unique_name) and delete it by hand.",
+			state.Name.ValueString(), state.FacetsResourceName.ValueString(), env.UniqueName.ValueString(), ns, ns))
+	return diags
+}
+
 // ImportState accepts "<task-name>" or "<namespace>/<task-name>".
 //
 // `name` is deliberately not reconstructed from the display_name label: that
 // label is sanitized for Kubernetes and cannot round-trip a name containing a
 // space or any other rejected character. Importing a silently wrong value is
-// worse than leaving it for the operator to supply.
+// worse than leaving it for the operator to supply. facets_actions writes the
+// name verbatim to the facets.cloud/action-name annotation on the Task of every
+// action with a title, so `name` is imported from that; the Task of an action
+// without a title, like every Task provider 1.4 rendered, lacks it.
 func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	namespace, taskName := tektonPipelinesNamespace, req.ID
 	if idx := strings.Index(req.ID, "/"); idx >= 0 {
@@ -564,13 +915,27 @@ func (r *FacetsActionsResource) ImportState(ctx context.Context, req resource.Im
 		FacetsResourceName: types.StringValue(labels["resource_name"]),
 		CloudAction:        types.BoolValue(labels["cloud_action"] == "true"),
 		CredentialsSecret:  types.StringValue(credentialsSecretName(taskName)),
+		// Only from the action-name annotation, which is lossless; never from
+		// the display_name label (see above).
+		Name:           importedActionName(task),
+		Title:          titleFromTask(task),
+		ResultContract: resultContractFromTask(task),
 	}
 
+	fields := "namespace, task_name, facets_resource_name, cloud_action"
+	mustSupply := "name, "
+	if !state.Name.IsNull() {
+		fields, mustSupply = "name, "+fields, ""
+	}
+	imported := fields
+	if !state.Title.IsNull() {
+		imported += " and title"
+	}
 	resp.Diagnostics.AddWarning("Partial import",
-		"Imported namespace, task_name, facets_resource_name and cloud_action. You must supply name, "+
+		"Imported "+imported+". You must supply "+mustSupply+
 			"facets_environment, facets_resource, steps and params in configuration: the Task does not "+
 			"retain them losslessly.")
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	resp.Diagnostics.Append(setImportedState(ctx, &resp.State, &state)...)
 }
 
 // reconcileCredentials writes the environment's credentials into the Secret.
@@ -624,8 +989,10 @@ func namespaceOrDefault(ns types.String) string {
 	return ns.ValueString()
 }
 
-// buildTask assembles the Task and fills in the computed fields on the model.
-func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActionsResourceModel) (*unstructured.Unstructured, diag.Diagnostics) {
+// buildTask assembles the Task under taskName and fills in the computed fields
+// on the model. The name is the caller's to choose: claimTask picks it when the
+// action is created, and every later render reuses the one in state.
+func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActionsResourceModel, taskName string) (*unstructured.Unstructured, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
 	var env tekton.FacetsEnvironmentModel
@@ -635,18 +1002,17 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 	if diags.HasError() {
 		return nil, diags
 	}
+	if taskName == "" {
+		diags.AddError("Internal error", "buildTask called without a Task name")
+		return nil, diags
+	}
 
 	namespace := namespaceOrDefault(plan.Namespace)
-	names := tekton.GenerateNames(
-		plan.FacetsResourceName.ValueString(),
-		env.UniqueName.ValueString(),
-		plan.Name.ValueString(),
-	)
 
 	plan.Namespace = types.StringValue(namespace)
-	plan.TaskName = types.StringValue(names.TaskName)
-	plan.ID = types.StringValue(namespace + "/" + names.TaskName)
-	plan.CredentialsSecret = types.StringValue(credentialsSecretName(names.TaskName))
+	plan.TaskName = types.StringValue(taskName)
+	plan.ID = types.StringValue(namespace + "/" + taskName)
+	plan.CredentialsSecret = types.StringValue(credentialsSecretName(taskName))
 
 	customLabels := map[string]string{}
 	if !plan.Labels.IsNull() {
@@ -687,12 +1053,33 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		secretForSteps = plan.CredentialsSecret.ValueString()
 	}
 
+	diags.Append(applyTitleDiags(plan.Title)...)
+	diags.Append(nameGateDiags(plan.Name, plan.Title)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+
+	// An action with a title gets the result plumbing; one without gets none of
+	// it, so its Task is exactly what provider 1.4 rendered (rendersResult).
+	withResult := rendersResult(plan.Title)
+
+	// With a title, every step gets FACETS_RESULT_FILE, after its own sorted env
+	// so the order stays deterministic. Every step here is a user step -- this
+	// resource renders no StepAction ref, which Tekton would reject env on. The
+	// name is reserved on every action either way (reservedEnvDiags).
 	tektonSteps := make([]interface{}, 0, len(steps))
 	for _, s := range steps {
+		diags.Append(reservedEnvDiags(s.Name.ValueString(), actionStepEnvNames(s))...)
+		if diags.HasError() {
+			return nil, diags
+		}
 		built, err := tekton.BuildActionStep(ctx, s, secretForSteps)
 		if err != nil {
 			diags.AddError("Invalid step", err.Error())
 			return nil, diags
+		}
+		if withResult {
+			tekton.ApplyResultEnv(built)
 		}
 		tektonSteps = append(tektonSteps, built)
 	}
@@ -712,15 +1099,39 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		}
 	}
 
+	// Tekton shows the description; without one, the title reads better than
+	// a snake_case name.
 	description := plan.Name.ValueString()
+	if t := plan.Title.ValueString(); t != "" {
+		description = t
+	}
 	if !plan.Description.IsNull() && plan.Description.ValueString() != "" {
 		description = plan.Description.ValueString()
 	}
 
-	return tekton.BuildTask(tekton.TaskSpec{
-		TaskName:    names.TaskName,
+	labels := metadata.LabelsAsInterface()
+
+	// The Task of an action with a title carries its name verbatim and its
+	// title: the action's identity and display name in the control plane, what
+	// import restores both from losslessly, and what tells this action's own
+	// Task apart from another's when Create finds its name taken. No schema:
+	// the control plane takes it from facets.yaml.
+	//
+	// An action without a title gets neither annotation nor result. The
+	// control plane falls back to the display_name label for it, as it always
+	// has, and Create's ownership check to the same label (ActionTaskOwnedBy).
+	spec := tekton.TaskSpec{
+		TaskName:    taskName,
 		Namespace:   namespace,
 		Description: description,
-		Labels:      metadata.LabelsAsInterface(),
-	}, tektonSteps, taskParams), diags
+		Labels:      labels,
+	}
+	plan.ResultContract = types.StringNull()
+	if withResult {
+		spec.Annotations = tekton.ActionAnnotations(plan.Name.ValueString(), plan.Title.ValueString())
+		spec.Results = tekton.ResultSpec()
+		plan.ResultContract = types.StringValue(tekton.ResultContractVersion)
+	}
+
+	return tekton.BuildTask(spec, tektonSteps, taskParams), diags
 }

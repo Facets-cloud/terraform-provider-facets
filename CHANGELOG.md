@@ -5,7 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - Unreleased
+
+### Added
+- **Action results** — a `facets_actions` action with a `title` can return one JSON object to Facets.
+
+  The schema is **not** in Terraform. A module declares the actions that return output in its `facets.yaml`, keyed by the action's `name`, each with a registered output type:
+
+  ```yaml
+  actions:
+    scale_up:
+      output_type: '@outputs/scale_result'
+  ```
+
+  Facets validates the result strictly against that output type's attributes, and fails the run on any mismatch. `raptor module validate` checks the `facets.yaml` declaration against the module's `facets_actions` before upload.
+
+  The provider's part is the plumbing, on the Task of **every action that sets `title`**, and only there:
+  - the annotation `facets.cloud/action-name`, the raw `name`;
+  - the annotation `facets.cloud/action-title`, the `title`;
+  - a `facets_result` Task result;
+  - `FACETS_RESULT_FILE=$(results.facets_result.path)` as the last env of every step.
+
+  An action without `title` gets none of it: its Task is exactly what 1.4 rendered (a test compares it with v1.4.0's output), it returns nothing, and upgrading plans no change for it. That costs nothing, because an action without `title` cannot be declared in `facets.yaml` `actions:` anyway (`raptor module validate` requires `title` for a declared action).
+
+  The script writes one JSON object there, of about 1 KB at most. Tekton carries it in each step container's termination message, and Kubernetes splits 12 KiB per pod across all of the pod's containers, Tekton's two init containers included. A step's budget is `min(4096, 12288 / (steps + 2))` bytes, less Tekton's own entries and the JSON escaping: about 4 KB for one step, 3 KB for two.
+
+  ```
+  script  ->  $FACETS_RESULT_FILE  ->  Task result facets_result  ->  TaskRun status.results  ->  Facets validates against facets.yaml actions.<name>.output_type
+  ```
+
+  - `FACETS_RESULT_FILE` is reserved on every action, with `title` or without: a step that sets it fails validation. So adding `title` never turns a working step into a rejected one.
+  - Renaming a declared action starts a new result history: Facets keys history on the action's `name`, so the old history stays under the old name and the renamed action starts empty. Changing only `title` keeps it.
+  - Steps share one result file: a plain `>` from a later step replaces an earlier one. Merge with `jq '. + {k: $v}' "$FACETS_RESULT_FILE"` to build the object across steps.
+  - Not added to the deprecated `facets_tekton_action_kubernetes` or `facets_tekton_action_aws`, nor to `facets_scale_actions`.
+- **`title` on `facets_actions`** — what Facets shows for the action. Setting it makes `name` an identifier, and then `name` must be snake_case (`^[a-z][a-z0-9_]{0,62}$`); a violation fails the plan. It also switches the result plumbing on. Only an action with a title and a snake_case name can be declared in `facets.yaml` `actions:`, and so return a result.
+
+  Without `title` (old style), `name` is not checked and works as before. The plan warns on create and on rename. Adding `title` to an existing action is one in-place update that adds the plumbing; removing it is one in-place update that drops it.
+- **`result_contract`** (computed) — the result plumbing on the Task. Planned from `title`: `v1` when it is set, null when it is not, and unknown (`known after apply`) while `title` itself is unknown, so the apply decides from the real value and never disagrees with the plan. Read records what the Task carries: `v1` for all of it, null for none of it, `""` for only part of it. A Task that disagrees with its title is updated in place; one that agrees plans nothing.
+
+### Changed
+- **`facets_actions` Task names are fixed at creation.** `task_name` (and with it `id` and `credentials_secret`) is chosen in Create and kept in state; `UseStateForUnknown` keeps all three known in update plans. New actions hash resource kind, resource name, environment and action name. **Existing actions keep their Task and Secret names**: nothing is recreated. State without a `task_name` falls back to the original formula.
+- **Import** restores `name` verbatim from the `facets.cloud/action-name` annotation, and restores `title` and `result_contract` from the Task. The Task of an action without `title`, like any Task rendered by an earlier version, has no annotation, so `name` is still left to be supplied, never taken from the lossy `display_name` label.
+
+### Fixed
+- **`facets_actions` with the same name on two resources of different kinds collided.** The Task name hashed resource name, environment and action name but not the kind, so `postgres/main` and `redis/main` each declaring `Restart` got one Task. New actions include the kind.
+- **`facets_actions` Create silently overwrote another action's Task** when the name was taken. Create now adopts a Task only when its labels and `facets.cloud/action-name` annotation (or `display_name` label, for a Task without the annotation) say it is this action's own. Otherwise it tries `<hash>-2` … `<hash>-20`, then fails with a clear error. The credentials Secret follows the chosen name and is only written once the name is claimed, so another action's credentials are never overwritten.
+- **A 1.4 action that dropped out of state would have got a second Task.** After `terraform state rm` or a state reset, Create first adopts the action's Task under the original name formula, as an upgrade with state keeps using it, instead of creating a new one next to it (which the control plane would list as a duplicate action). It adopts only a `facets_actions` Task of the same identity: never a `facets_tekton_action_*` Task (it has a setup-credentials `ref` step) or a `facets_scale_actions` Task (it has the release-type label), which the same apply may be destroying.
+- **Renaming a `facets_actions` action failed the apply** with `failed to get current resource … not found`, and orphaned the old Task and Secret. Update derived the Task name again from the new name and looked for a Task under it. Changing `name`, `title`, `facets_resource_name`, `facets_resource.kind` or `facets_environment.unique_name` is now an in-place update of the same Task.
+- **`terraform import` of `facets_tekton_action_kubernetes` and `facets_actions` failed with `Value Conversion Error`** on the attributes import cannot reconstruct (`facets_environment`, `facets_resource`, `steps`, `params`, `labels`, ...). Import now writes only the attributes it recovers and leaves the rest null.
+- Validation no longer fails with a `Value Conversion Error` when `steps` is a known list with an unknown element, such as `steps = [var.ok ? local.a : local.b]`.
+- **`facets_actions` guessed at a Task name it could not know.** With no `task_name` in state and a blank name, resource or environment, refresh and destroy hashed the blanks into the name of a Task that never existed: the lookup found nothing, so refresh dropped the action from state and destroy reported success, both without a word about the Task the action might still have. A name is no longer derived from an incomplete identity. Refresh warns ("Unknown Task name") and keeps the state. Destroy removes the action and warns ("Task not deleted"), naming the action, its resource, environment and namespace, so a Task left in the cluster, which Facets still lists as an action, is visible. An update claims a Task as a create would, adopting the action's own if it finds it.
+
+### Compatibility
+**Upgrading plans no change for existing actions.** Every `facets_actions` written for 1.4 has no `title`, and a 1.5.0 plan for it equals its state: no `~ update in-place`, no replacement, Task and Secret names untouched. A later update made for another reason renders its Task just as 1.4 would have, because 1.5.0 renders an action without `title` exactly as 1.4 did.
+
+The one exception is a step that already sets an `env` variable named `FACETS_RESULT_FILE`. The name is now reserved on every action, with `title` or without, so such a module fails validation ("Reserved environment variable") until it renames the variable.
+
+The first change comes only when a module sets `title` on an action (and, with it, a snake_case `name`): one in-place update of the same Task, which adds the result plumbing. Removing `title` again is one in-place update that drops it. `facets_tekton_action_aws`, `facets_tekton_action_kubernetes` and `facets_scale_actions` are unchanged.
+
+An environment that applied a 1.5.0 pre-release, which put the plumbing on every Task, plans one in-place update per action without `title` that drops it again.
+
+### Release notes
+**Release order.** Each step needs the one before it:
+1. Merge and deploy control-plane #3464, which reads `facets.yaml` `actions:` and collects and validates the results.
+2. Tag `v1.5.0`, and make sure the release reaches the provider mirror the control plane's Terraform runners install from.
+3. Merge and release raptor #733. From then on `raptor module validate` makes a module that declares `facets.yaml` `actions:` require `facets >= 1.5.0`, which only resolves once step 2 is done.
+
+**Selective releases and the saved lock.** A selective release starts from the environment's saved `.terraform.lock.hcl`. When that lock still pins a 1.4.x `facets` provider and the module requires `facets >= 1.5.0`, the release pipeline falls back from the saved lock and installs 1.5.0, so the release succeeds (tested on a live control plane). A selective release of a module without a `>= 1.5.0` pin keeps the saved 1.4.x lock until the next full release, which is harmless for actions without `title`. A module that sets `title` but pins `facets` below 1.5.0 fails with `Unsupported argument "title"` instead; `raptor module validate` (raptor #733) rejects that pin before upload.
+
+**Rolling back to 1.4.0** is a no-op for an action without `title` that 1.4 created, as long as its `name`, `facets_resource_name` and `facets_environment.unique_name` have not changed since. An action created on 1.5.0, or one that changed any of those three on 1.5.0, has a Task name 1.4 cannot work out: 1.4 derives the name again on every update and ignores `task_name` in state. It still refreshes and destroys such an action, but its next update fails with `failed to get current resource … not found` until the provider is back on 1.5.0. A module with a titled action fails on 1.4 with `Unsupported argument "title"`, so roll back the module too.
+
+## [1.4.0] - 2026-12-10
 
 ### Added
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
@@ -20,6 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Import takes `<namespace>/<scale-down-task>/<scale-up-task>` and rejects a swapped ID or halves of different pairs by checking each Task's labels.
   - **`facets_actions` and `facets_tekton_action_kubernetes` now reject `facets.cloud/release-type` in `labels`** at plan time, compared after sanitization, and the label builder drops it from custom labels as well. A configuration setting it no longer plans; the label meant nothing before the control plane began selecting on it. `facets_tekton_action_aws` has no `labels`.
 
+### Compatibility
+Additive. `facets_actions`, `facets_tekton_action_aws` and `facets_tekton_action_kubernetes` are unchanged apart from the `facets.cloud/release-type` guard above, which only rejects a label the control plane never read before.
+
+## [1.3.0] - 2026-09-07
+
+### Added
 - **`facets_actions`** — one action resource for every cloud, replacing the need for a separate resource type per provider.
 
   **Credentials never reach the rendered Task.** Whatever supplies them, the provider writes them to a Kubernetes Secret and attaches it to every step with `envFrom`, so the Task carries only a `secretRef`. Two sources, in precedence order: the `credentials` map on the resource, which a module fills from its own `cloud_account` input, and variables prefixed `FACETS_ACTION_CRED_` in the provider's own environment.
