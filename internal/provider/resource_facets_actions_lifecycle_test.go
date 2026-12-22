@@ -565,6 +565,53 @@ func TestFacetsActionsUpdate_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T)
 	}
 }
 
+// State that cannot say which Task the action has (no task_name, and a blank
+// environment to derive one from) does not fail the apply: Update claims a
+// Task as Create would. Here the planned identity finds the action's own Task
+// under the original formula, so it is adopted and no second Task appears.
+func TestFacetsActionsUpdate_ClaimsATaskWhenTaskNameUnknown(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	old := legacyTaskName(a)
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, renderedTask(ctx, t, a, old))
+
+	prior := a // task_name, id, credentials_secret, result_contract null
+	prior.env = ""
+	m := doUpdate(ctx, t, r, prior, a.unknownComputed())
+
+	if m.TaskName.ValueString() != old || m.ID.ValueString() != lifecycleNS+"/"+old ||
+		m.CredentialsSecret.ValueString() != credentialsSecretName(old) {
+		t.Errorf("task_name, id, credentials_secret = %v, %v, %v; want those of %q",
+			m.TaskName, m.ID, m.CredentialsSecret, old)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != old {
+		t.Errorf("want only the action's own Task, got %v", names)
+	}
+	if !secretExists(ctx, t, c, credentialsSecretName(old)) {
+		t.Error("credentials Secret not written for the claimed Task")
+	}
+}
+
+// With no Task of its own to find, the same Update creates one under the name
+// a new action gets.
+func TestFacetsActionsUpdate_CreatesATaskWhenTaskNameUnknown(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	r, c := actionsWithFake(nil)
+
+	prior := a
+	prior.env = ""
+	m := doUpdate(ctx, t, r, prior, a.unknownComputed())
+
+	want := tekton.GenerateActionTaskName(a.kind, a.resourceName, a.env, a.name)
+	if m.TaskName.ValueString() != want {
+		t.Errorf("task_name = %v, want %q", m.TaskName, want)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 || names[0] != want {
+		t.Errorf("want one new Task %q, got %v", want, names)
+	}
+}
+
 // --- Read / import ----------------------------------------------------------
 
 // Read and import record the result contract the Task carries: v1 for the
@@ -676,6 +723,51 @@ func TestFacetsActionsRead_EmptyTaskNameFallsBackToLegacyFormula(t *testing.T) {
 	}
 	if got := getString(ctx, t, resp.State, "task_name"); got.ValueString() != old {
 		t.Errorf("task_name = %v, want %q", got, old)
+	}
+}
+
+// State with no task_name and not enough identity to derive one must not fail
+// the refresh: an error there fails every plan, a destroy included, so Delete
+// and its "Task not deleted" warning could never run. Read warns and keeps the
+// state exactly as it was.
+func TestFacetsActionsRead_WarnsWhenTaskNameUnknown(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	r, c := actionsWithFake(map[string]string{"TOKEN": "x"}, renderedTask(ctx, t, a, legacyTaskName(a)))
+	s := contractSchema(ctx, t, r)
+
+	state := a // task_name, id, credentials_secret null
+	state.env = ""
+	raw := actionRaw(ctx, s, state)
+
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: s, Raw: raw}}
+	r.Read(ctx, resource.ReadRequest{State: resp.State}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read failed instead of warning: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, w := range resp.Diagnostics.Warnings() {
+		if w.Summary() == "Unknown Task name" && strings.Contains(w.Detail(), testActionName) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no warning naming the action: %v", resp.Diagnostics)
+	}
+	if !resp.State.Raw.Equal(raw) {
+		t.Errorf("Read changed the state:\n got: %v\nwant: %v", resp.State.Raw, raw)
+	}
+	if names := taskNames(ctx, t, c); len(names) != 1 {
+		t.Errorf("Read touched Tasks it could not attribute: %v", names)
+	}
+	if secretExists(ctx, t, c, credentialsSecretName(legacyTaskName(a))) {
+		t.Error("Read wrote a credentials Secret for a Task it could not name")
+	}
+
+	// The destroy that follows goes through, with Delete's own warning.
+	diags := doDelete(ctx, t, r, state)
+	if diags.HasError() || diags.WarningsCount() != 1 {
+		t.Errorf("Delete after Read: %v", diags)
 	}
 }
 
@@ -1089,6 +1181,24 @@ func TestFacetsActionsPlan_EmptyTaskNamePlansLegacyName(t *testing.T) {
 	}
 	if got := plannedString(t, planned, "task_name"); !got.Equal(tftypes.NewValue(tftypes.String, legacyTaskName(a))) {
 		t.Errorf("planned task_name = %v, want %q", got, legacyTaskName(a))
+	}
+}
+
+// State that cannot name its Task plans task_name, id and credentials_secret
+// as unknown, which is what lets Update claim a Task under any name.
+func TestFacetsActionsPlan_UnknownTaskNamePlansUnknown(t *testing.T) {
+	ctx := context.Background()
+	a := baseArgs()
+	prior := a
+	prior.env = ""
+	planned, replace := planAction(ctx, t, prior, a)
+	if len(replace) != 0 {
+		t.Errorf("requires replacement: %v", replace)
+	}
+	for _, attr := range []string{"task_name", "id", "credentials_secret"} {
+		if got := plannedString(t, planned, attr); got.IsKnown() {
+			t.Errorf("planned %s = %v, want unknown", attr, got)
+		}
 	}
 }
 

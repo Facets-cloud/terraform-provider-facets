@@ -545,17 +545,30 @@ func (r *FacetsActionsResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	// The Task comes first, because it is what decides the name -- and so the
-	// Secret's name. Writing the Secret before the name is claimed could put
-	// this action's credentials into a Secret another action owns.
-	outcome, diags := r.claimTask(ctx, ops, &plan)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(r.claimTaskAndCredentials(ctx, ops, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	credDiags := r.reconcileCredentials(ctx, ops, &plan, false)
-	resp.Diagnostics.Append(credDiags...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+}
+
+// claimTaskAndCredentials gives an action that has no Task yet its Task and
+// its credentials Secret, and records their names on the model. Create uses
+// it, and so does Update for state that cannot say which Task the action has.
+func (r *FacetsActionsResource) claimTaskAndCredentials(
+	ctx context.Context, ops *tekton.ResourceOperations, plan *FacetsActionsResourceModel,
+) diag.Diagnostics {
+	// The Task comes first, because it is what decides the name -- and so the
+	// Secret's name. Writing the Secret before the name is claimed could put
+	// this action's credentials into a Secret another action owns.
+	outcome, diags := r.claimTask(ctx, ops, plan)
+	if diags.HasError() {
+		return diags
+	}
+
+	credDiags := r.reconcileCredentials(ctx, ops, plan, false)
+	diags.Append(credDiags...)
 	if credDiags.HasError() {
 		// A Task whose steps reference a Secret that does not exist starts and
 		// fails at the pod, so a Task this apply created is removed again. One it
@@ -565,15 +578,13 @@ func (r *FacetsActionsResource) Create(ctx context.Context, req resource.CreateR
 			ns := namespaceOrDefault(plan.Namespace)
 			if err := ops.DeleteResource(ctx, ns, plan.TaskName.ValueString(),
 				actionTaskGVR.Group, actionTaskGVR.Version, actionTaskGVR.Resource); err != nil {
-				resp.Diagnostics.AddWarning("Task not rolled back",
+				diags.AddWarning("Task not rolled back",
 					fmt.Sprintf("Could not remove Task %s/%s after the credentials Secret failed: %s. "+
 						"The next apply adopts it.", ns, plan.TaskName.ValueString(), err))
 			}
 		}
-		return
 	}
-
-	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	return diags
 }
 
 // claimTask creates the action's Task under a name no other action holds, and
@@ -678,7 +689,13 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	if !known {
-		resp.Diagnostics.AddError("Unknown Task name", "The state records no task_name and not enough of the action's identity to derive it.")
+		// A warning, and the state is kept as it is. An error would fail every
+		// plan, a destroy included, so the action could never be removed.
+		// Dropping it from state would let a destroy finish without Delete ever
+		// running, and with it the "Task not deleted" warning. Kept, the action
+		// goes where it was headed: Delete warns, and Update claims a Task for
+		// it as Create would.
+		resp.Diagnostics.Append(unknownTaskNameWarning(&state)...)
 		return
 	}
 	if state.TaskName.ValueString() != taskName {
@@ -727,6 +744,10 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 // but namespace updates in place, including the name, resource and environment
 // that the Task name was derived from at creation: the Task keeps its name and
 // takes the new labels and annotation.
+//
+// The one exception is state that cannot say which Task that is: no task_name,
+// and not enough identity to derive one. The action then claims a Task as
+// Create does, rather than fail every apply.
 func (r *FacetsActionsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state FacetsActionsResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -747,7 +768,15 @@ func (r *FacetsActionsResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	if !known {
-		resp.Diagnostics.AddError("Unknown Task name", "The state records no task_name and not enough of the action's identity to derive it.")
+		// The state cannot say which Task the action has (see Read), so there is
+		// none to update. The plan left task_name unknown (ModifyPlan), and the
+		// action claims one the way Create does: its own Task is adopted if the
+		// planned identity finds it, and a new one is created otherwise.
+		resp.Diagnostics.Append(r.claimTaskAndCredentials(ctx, ops, &plan)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		return
 	}
 
@@ -813,6 +842,19 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 		// teardown is exactly what this delete exists to prevent.
 		resp.Diagnostics.AddError("Error deleting credentials Secret", secretErr.Error())
 	}
+}
+
+// unknownTaskNameWarning reports that Read could not tell which Task the action
+// has, and so refreshed nothing.
+func unknownTaskNameWarning(state *FacetsActionsResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	diags.AddWarning("Unknown Task name",
+		fmt.Sprintf("The state of facets_actions %q (facets_resource_name %q) records no task_name and not "+
+			"enough of the action's identity to derive one, so its Task was not refreshed. The next apply "+
+			"claims a Task for it as a create would, adopting the action's own if it finds it. A destroy "+
+			"removes the action from state without deleting a Task.",
+			state.Name.ValueString(), state.FacetsResourceName.ValueString()))
+	return diags
 }
 
 // orphanedTaskWarning reports that Delete could not tell which Task the action
