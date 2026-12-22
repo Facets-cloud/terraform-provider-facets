@@ -434,20 +434,18 @@ func identityOf(ctx context.Context, m *FacetsActionsResourceModel) (id actionId
 // State without a task_name predates it being recorded. Its Task was named by
 // the original formula (tekton.GenerateNames) from the identity in state, which
 // is reproduced here so the action keeps its Task rather than being recreated.
-// fallback supplies any identity the state lacks. known is false when the name
-// cannot be derived: the identity is unknown, or the state lacks part of it
-// (hashing a blank name, resource or environment would only name a Task that
-// was never created).
-func existingTaskName(ctx context.Context, state, fallback *FacetsActionsResourceModel) (name string, known bool, diags diag.Diagnostics) {
+// known is false when the name cannot be derived: the identity is unknown, or
+// the state lacks part of it (hashing a blank name, resource or environment
+// would only name a Task that was never created). The planned identity never
+// fills the gap: a name derived from it is a guess, and Update would fail on a
+// Task that is not there. Update claims a Task instead, which looks under the
+// original formula first.
+func existingTaskName(ctx context.Context, state *FacetsActionsResourceModel) (name string, known bool, diags diag.Diagnostics) {
 	if !state.TaskName.IsUnknown() && state.TaskName.ValueString() != "" {
 		return state.TaskName.ValueString(), true, diags
 	}
 
-	src := state
-	if fallback != nil && (state.Name.IsNull() || state.FacetsResourceName.IsNull() || state.FacetsEnvironment.IsNull()) {
-		src = fallback
-	}
-	id, known, diags := identityOf(ctx, src)
+	id, known, diags := identityOf(ctx, state)
 	if !known || diags.HasError() {
 		return "", false, diags
 	}
@@ -508,7 +506,7 @@ func (r *FacetsActionsResource) ModifyPlan(ctx context.Context, req resource.Mod
 		return
 	}
 
-	taskName, known, diags := existingTaskName(ctx, &state, &plan)
+	taskName, known, diags := existingTaskName(ctx, &state)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -683,7 +681,7 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 
 	// Recording the name of a Task the state predates recording is not drift:
 	// it is the Task this action has always managed.
-	taskName, known, diags := existingTaskName(ctx, &state, nil)
+	taskName, known, diags := existingTaskName(ctx, &state)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -762,7 +760,7 @@ func (r *FacetsActionsResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	taskName, known, diags := existingTaskName(ctx, &state, &plan)
+	taskName, known, diags := existingTaskName(ctx, &state)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -816,7 +814,7 @@ func (r *FacetsActionsResource) Delete(ctx context.Context, req resource.DeleteR
 	}
 
 	ns := namespaceOrDefault(state.Namespace)
-	taskName, known, diags := existingTaskName(ctx, &state, nil)
+	taskName, known, diags := existingTaskName(ctx, &state)
 	resp.Diagnostics.Append(diags...)
 
 	// Both objects belong to this action alone, so both go. Attempted
