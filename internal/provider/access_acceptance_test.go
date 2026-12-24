@@ -532,3 +532,53 @@ func TestAccAccessFailedCreate(t *testing.T) {
 		t.Errorf("expected exactly one attempted POST, got %d", fixture.groupPosts)
 	}
 }
+
+func TestAccAccessPersonCreateChecksLiveAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		groups     []string
+		legacy     string
+		roles      []string
+		wantWrites int
+		wantImport bool
+	}{
+		{name: "existing group access requires import", groups: []string{"group-a", "group-b"}, roles: []string{"VIEWER"}, wantImport: true},
+		{name: "existing direct access requires import", roles: []string{"VIEWER"}, wantImport: true},
+		{name: "matching access needs no write", groups: []string{"group-a"}, legacy: "group-a", roles: []string{"VIEWER"}},
+		{name: "first sign-in without a group", roles: []string{"CC-GUEST"}, wantWrites: 1},
+		{name: "first sign-in with no stored roles", wantWrites: 1},
+		{name: "first sign-in with the default group", legacy: "default", roles: []string{"CC-GUEST"}, wantWrites: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newAccessFixture()
+			fixture.groups["default"] = fixtureGroup("default", "DEFAULT_GROUP")
+			user := fixtureUser("user-a", "member@example.test", tc.groups, tc.roles)
+			if tc.legacy != "" {
+				user["groupId"] = tc.legacy
+			}
+			fixture.users["user-a"] = user
+			cli := newAccessCLI(t, fixture)
+			cli.config(t, `
+resource "facets_access_person" "member" {
+  email = "member@example.test"
+  groups = ["operators"]
+}
+`)
+			cli.run(t, 0, "init")
+			if tc.wantImport {
+				output := cli.run(t, 1, "apply", "-auto-approve")
+				if !strings.Contains(output, "import the person by user ID") {
+					t.Fatalf("expected an import diagnostic\n%s", output)
+				}
+			} else {
+				cli.run(t, 0, "apply", "-auto-approve")
+				cli.run(t, 0, "plan", "-detailed-exitcode")
+			}
+			fixture.mu.Lock()
+			defer fixture.mu.Unlock()
+			if fixture.writes != tc.wantWrites {
+				t.Errorf("API writes = %d, want %d", fixture.writes, tc.wantWrites)
+			}
+		})
+	}
+}

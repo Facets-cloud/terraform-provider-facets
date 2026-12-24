@@ -1,8 +1,14 @@
 # facets_access_person
 
 Sets access for an existing user on a Facets control plane. If the user has not
-signed in yet, the provider records a pending binding and warns. A later apply
-will set access after the user's account exists.
+signed in yet, the provider records a pending binding and warns. After the user
+signs in, the next plan shows their live access and any changes to apply.
+
+When you first manage an existing user, matching access needs no write. The
+provider can apply changes straight away if the user has only first-sign-in
+access. This means no group or only `DEFAULT_GROUP`, and no direct role other
+than `CC-GUEST`. For any other change, import the person by user ID so the plan
+shows which access will change.
 
 | Attribute | Meaning |
 | --- | --- |

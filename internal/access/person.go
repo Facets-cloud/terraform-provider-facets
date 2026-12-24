@@ -234,8 +234,8 @@ func (c *client) desiredGroupIDs(ctx context.Context, names []string) ([]string,
 	return ids, nil
 }
 
-func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRoles []string) (document, error) {
-	_, roles, err := c.personAccess(ctx, user)
+func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRoles []string, newBinding bool) (document, error) {
+	currentNames, roles, err := c.personAccess(ctx, user)
 	if err != nil {
 		return nil, err
 	}
@@ -248,8 +248,29 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 	if err != nil {
 		return nil, err
 	}
-	if slices.Equal(currentIDs, ids) && legacy == "" &&
-		(len(ids) != 0 || slices.Equal(sortedSet(roles), sortedSet(desiredRoles))) {
+	rolesMatch := len(ids) != 0 || slices.Equal(sortedSet(roles), sortedSet(desiredRoles))
+	if newBinding {
+		effectiveIDs := currentIDs
+		if len(effectiveIDs) == 0 && legacy != "" {
+			effectiveIDs = []string{legacy}
+		}
+		if slices.Equal(effectiveIDs, ids) && rolesMatch {
+			return user, nil
+		}
+		firstSignInGroups := len(effectiveIDs) == 0 ||
+			(len(effectiveIDs) == 1 && strings.EqualFold(currentNames[0], "DEFAULT_GROUP") &&
+				(legacy == "" || legacy == effectiveIDs[0]))
+		hasOtherRole := slices.ContainsFunc(roles, func(role string) bool {
+			return !strings.EqualFold(role, guestRole)
+		})
+		if !firstSignInGroups || hasOtherRole {
+			return nil, errors.New("live access differs from the plan; import the person by user ID to review access changes")
+		}
+		if len(ids) != 0 && len(roles) == 0 {
+			// The user update API requires a role even when groups supply the effective grants.
+			roles = []string{guestRole}
+		}
+	} else if slices.Equal(currentIDs, ids) && legacy == "" && rolesMatch {
 		return user, nil
 	}
 	if len(ids) != 0 && len(roles) == 0 {
@@ -267,6 +288,8 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 	payload["groupId"] = nil
 	if len(ids) == 0 {
 		payload["roles"] = desiredRoles
+	} else {
+		payload["roles"] = roles
 	}
 	id := user["id"].(string)
 	route, err := objectRoute("/api/users/", id)
@@ -342,7 +365,8 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 	}
 	var user document
 	var err error
-	if id == "" || id == pendingPersonID {
+	newBinding := id == "" || id == pendingPersonID
+	if newBinding {
 		// Check the signed-in name before the discovery endpoint, which can repair Guest roles.
 		var current document
 		current, err = r.api.currentUser(ctx)
@@ -375,7 +399,7 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 		diagnostics.AddWarning("Facets person is pending", "The person has not signed in to this control plane. A later run will apply the binding after their account exists.")
 		return
 	}
-	user, err = r.api.bindPerson(ctx, user, ids, roles)
+	user, err = r.api.bindPerson(ctx, user, ids, roles, newBinding)
 	if err != nil {
 		diagnostics.AddError("Facets person binding failed", err.Error())
 		return
