@@ -117,7 +117,7 @@ func (f *accessFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "/cc-ui/v1/custom-role/roles":
-		send([]map[string]any{{"roleName": "VIEWER", "baseRole": true}, {"roleName": "project-role"}, {"roleName": "CC-ADMIN"}})
+		send([]map[string]any{{"roleName": "VIEWER", "baseRole": true}, {"roleName": "CC-GUEST", "baseRole": true}, {"roleName": "project-role"}, {"roleName": "CC-ADMIN"}})
 		return
 	case "/cc-ui/v1/user-groups/":
 		if r.Method == http.MethodGet {
@@ -376,14 +376,17 @@ func TestAccAccessPendingClearAndCreateRecovery(t *testing.T) {
 	if fixture.groupPosts != 1 || fixture.listReads != 1 {
 		t.Errorf("expected one group POST and one user discovery, got %d and %d", fixture.groupPosts, fixture.listReads)
 	}
-	fixture.users["user-a"] = fixtureUser("user-a", "member@example.test", nil, []string{"VIEWER"})
-	fixture.users["user-b"] = fixtureUser("user-b", "direct@example.test", nil, []string{"VIEWER"})
+	fixture.users["user-a"] = fixtureUser("user-a", "member@example.test", nil, []string{"CC-GUEST"})
+	fixture.users["user-b"] = fixtureUser("user-b", "direct@example.test", nil, []string{"CC-GUEST"})
 	fixture.mu.Unlock()
 	cli.run(t, 0, "apply", "-auto-approve")
 	output = cli.run(t, 1, "destroy", "-auto-approve", "-target=facets_access_person.member")
 	if !strings.Contains(output, "set groups to []") {
 		t.Fatalf("unsafe destroy was not refused as expected\n%s", output)
 	}
+	fixture.mu.Lock()
+	fixture.users["user-a"]["roles"] = []string{"VIEWER"}
+	fixture.mu.Unlock()
 	cli.config(t, group+fmt.Sprintf(accessPeople, "", ""))
 	output = cli.run(t, 2, "plan", "-detailed-exitcode")
 	if !strings.Contains(output, "CC-GUEST") {

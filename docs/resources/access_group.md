@@ -30,6 +30,9 @@ terraform import facets_access_group.readers GROUP_ID
 ```
 
 The provider protects `DEFAULT_GROUP`, `admins`, and groups of the signed-in
-identity. It also prevents deletion of `developer`, `developers`, and `viewers`.
+identity. It also prevents renaming or deleting `developer`, `developers`, and `viewers`.
+A renamed group must have a unique name, ignoring case. You can import groups
+that grant `CC-ADMIN`, `ADMIN`, or `USER_ADMIN` and plan with matching
+configuration. The provider refuses writes to those groups.
 For an existing name or a create with an unclear result, find the group in
 Facets and confirm ownership before importing it.

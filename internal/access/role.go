@@ -74,7 +74,23 @@ func (c *client) validatePermissions(ctx context.Context, desired []string) erro
 	return nil
 }
 
+func accessPermissionsChanged(prior, desired document) bool {
+	before, after := stringSet(prior["permissions"]), stringSet(desired["permissions"])
+	for _, permission := range []string{
+		"USER_WRITE", "USER_DELETE", "USER_GROUP_WRITE", "USER_GROUP_DELETE",
+		"CUSTOM_ROLE_WRITE", "CUSTOM_ROLE_DELETE", "CI_USER_TOKEN_MANAGE",
+	} {
+		if slices.Contains(before, permission) != slices.Contains(after, permission) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *client) createRole(ctx context.Context, desired document) (document, error) {
+	if accessPermissionsChanged(nil, desired) {
+		return nil, errors.New("roles with access-control permissions cannot be created")
+	}
 	id, _ := desired["roleName"].(string)
 	if !validSegment(id) || id == "roles" {
 		return nil, errors.New("invalid custom role name")
@@ -128,6 +144,9 @@ func (c *client) updateRole(ctx context.Context, id string, prior, desired docum
 	if !sameFields(current, prior, roleFields) {
 		return nil, errors.New("role changed since the plan; refresh and review a new plan")
 	}
+	if accessPermissionsChanged(current, desired) {
+		return nil, errors.New("role updates cannot add or remove access-control permissions")
+	}
 	if current["raptorMode"] != "INHERIT" {
 		return nil, errors.New("role updates require inherited Raptor permissions")
 	}
@@ -160,6 +179,9 @@ func (c *client) deleteRole(ctx context.Context, id string, prior document, revi
 	}
 	if reviewed != reviewDigest(current, false) || !sameFields(current, prior, roleFields) {
 		return errors.New("the remote object changed since review; refresh and review a new plan")
+	}
+	if accessPermissionsChanged(current, nil) {
+		return errors.New("roles with access-control permissions cannot be deleted")
 	}
 	var groups []document
 	if err := c.request(ctx, http.MethodGet, groupPath, nil, &groups); err != nil {

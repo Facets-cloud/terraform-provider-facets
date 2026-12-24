@@ -169,13 +169,49 @@ func (c *client) validateResourceGroups(ctx context.Context, projects, ids []str
 	return nil
 }
 
+func groupHasAdminRole(group document) bool {
+	base, _ := group["baseRole"].(string)
+	if adminRole(base) || includesAdmin(stringSet(group["additionalRoles"])) {
+		return true
+	}
+	for _, role := range roleBindings(group["clusterRoleBindings"]) {
+		if adminRole(role) {
+			return true
+		}
+	}
+	return false
+}
+
+func protectedGroupName(name string) bool {
+	switch strings.ToLower(name) {
+	case "developer", "developers", "viewers":
+		return true
+	}
+	return false
+}
+
+func (c *client) checkGroupNameAvailable(ctx context.Context, name, id string) error {
+	existing, err := c.findGroup(ctx, name)
+	if missing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing["id"] != id {
+		return errors.New("group already exists; import it after confirming ownership")
+	}
+	return nil
+}
+
 func (c *client) createGroup(ctx context.Context, desired document, unrestricted bool) (document, error) {
 	if err := c.validateGroup(ctx, desired, unrestricted); err != nil {
 		return nil, err
 	}
-	if _, err := c.findGroup(ctx, desired["groupName"].(string)); err == nil {
-		return nil, errors.New("group already exists; import it after confirming ownership")
-	} else if !missing(err) {
+	if groupHasAdminRole(desired) {
+		return nil, errors.New("groups with administrative roles cannot be created")
+	}
+	if err := c.checkGroupNameAvailable(ctx, desired["groupName"].(string), ""); err != nil {
 		return nil, err
 	}
 	var bytes [12]byte
@@ -241,6 +277,17 @@ func (c *client) updateGroup(ctx context.Context, id string, prior, desired docu
 	if err := c.validateGroup(ctx, desired, unrestricted); err != nil {
 		return nil, err
 	}
+	if groupHasAdminRole(current) || groupHasAdminRole(desired) {
+		return nil, errors.New("groups with administrative roles cannot be updated")
+	}
+	if current["groupName"] != desired["groupName"] {
+		if protectedGroupName(current["groupName"].(string)) {
+			return nil, errors.New("bootstrap groups cannot be renamed")
+		}
+		if err := c.checkGroupNameAvailable(ctx, desired["groupName"].(string), id); err != nil {
+			return nil, err
+		}
+	}
 	payload, err := groupPayload(current, desired)
 	if err != nil {
 		return nil, err
@@ -259,9 +306,11 @@ func (c *client) deleteGroup(ctx context.Context, id string, prior document, rev
 		}
 		return err
 	}
-	switch strings.ToLower(current["groupName"].(string)) {
-	case "developer", "developers", "viewers":
+	if protectedGroupName(current["groupName"].(string)) {
 		return errors.New("bootstrap groups cannot be deleted")
+	}
+	if groupHasAdminRole(current) {
+		return errors.New("groups with administrative roles cannot be deleted")
 	}
 	if err := c.protectObject(ctx, id, true); err != nil {
 		return err

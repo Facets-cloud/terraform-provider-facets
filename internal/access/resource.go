@@ -91,6 +91,7 @@ func missingConfiguration(diagnostics *diag.Diagnostics) {
 
 func (r *accessResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
+		r.checkPlannedAccess(ctx, req, resp, false)
 		return
 	}
 	var newName types.String
@@ -132,6 +133,7 @@ func (r *accessResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 			}
 		}
 	}
+	r.checkPlannedAccess(ctx, req, resp, replacingRole)
 	if resp.Diagnostics.HasError() || r.api == nil {
 		return
 	}
@@ -437,4 +439,97 @@ func (r *accessResource) Delete(ctx context.Context, req resource.DeleteRequest,
 
 func (r *accessResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// Read only the parts of the plan that are known. Apply checks the resolved values again.
+func (r *accessResource) knownFields(ctx context.Context, reader attributesReader, diagnostics *diag.Diagnostics) (document, map[string]bool) {
+	known := document{}
+	partial := map[string]bool{}
+	for _, field := range r.fields() {
+		switch {
+		case field.name == "environment_roles":
+			var value types.Map
+			diagnostics.Append(reader.GetAttribute(ctx, path.Root(field.name), &value)...)
+			if !value.IsUnknown() && !value.IsNull() {
+				roles := map[string]string{}
+				for key, element := range value.Elements() {
+					if element.IsUnknown() {
+						partial[field.key] = true
+					} else {
+						roles[key] = element.(types.String).ValueString()
+					}
+				}
+				known[field.key] = roles
+			}
+		case field.set:
+			var value types.Set
+			diagnostics.Append(reader.GetAttribute(ctx, path.Root(field.name), &value)...)
+			if !value.IsUnknown() && !value.IsNull() {
+				values := make([]string, 0, len(value.Elements()))
+				for _, element := range value.Elements() {
+					if element.IsUnknown() {
+						partial[field.key] = true
+					} else {
+						values = append(values, element.(types.String).ValueString())
+					}
+				}
+				known[field.key] = values
+			}
+		default:
+			var value types.String
+			diagnostics.Append(reader.GetAttribute(ctx, path.Root(field.name), &value)...)
+			if !value.IsUnknown() && !value.IsNull() {
+				known[field.key] = value.ValueString()
+			}
+		}
+	}
+	return known, partial
+}
+
+func (r *accessResource) checkPlannedAccess(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse, replace bool) {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	create, destroy := req.State.Raw.IsNull(), req.Plan.Raw.IsNull()
+	var before, after document
+	var partial map[string]bool
+	if !create {
+		before, _ = r.knownFields(ctx, req.State, &resp.Diagnostics)
+	}
+	if !destroy {
+		after, partial = r.knownFields(ctx, req.Plan, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !r.group {
+		comparedPrior := before
+		if partial["permissions"] {
+			// Known additions are reviewable before the remaining permissions resolve.
+			knownPermissions := stringSet(after["permissions"])
+			kept := slices.DeleteFunc(stringSet(before["permissions"]), func(permission string) bool {
+				return !slices.Contains(knownPermissions, permission)
+			})
+			comparedPrior = document{"permissions": kept}
+		}
+		if ((create || replace) && accessPermissionsChanged(nil, after)) ||
+			((destroy || replace) && accessPermissionsChanged(before, nil)) ||
+			(!create && !destroy && !replace && after["permissions"] != nil && accessPermissionsChanged(comparedPrior, after)) {
+			resp.Diagnostics.AddError("Access-control permissions are protected", "Role writes cannot add or remove access-control permissions.")
+		}
+		return
+	}
+	changed := create || destroy
+	for _, f := range groupFields {
+		if _, ok := after[f.key]; ok && !partial[f.key] && !sameFields(before, after, []field{f}) {
+			changed = true
+		}
+	}
+	if changed && (groupHasAdminRole(before) || groupHasAdminRole(after)) {
+		resp.Diagnostics.AddError("Administrative groups are protected", "Groups with administrative roles cannot be written.")
+	}
+	oldName, _ := before["groupName"].(string)
+	if newName, ok := after["groupName"].(string); ok && newName != oldName && protectedGroupName(oldName) {
+		resp.Diagnostics.AddError("Bootstrap group is protected", "Bootstrap groups cannot be renamed.")
+	}
 }

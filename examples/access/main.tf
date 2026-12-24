@@ -17,6 +17,7 @@ variable "control_plane_username" {
 variable "control_plane_token" {
   type      = string
   sensitive = true
+  ephemeral = true
 }
 
 variable "permission_keys" {

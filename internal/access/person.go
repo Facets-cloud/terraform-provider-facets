@@ -18,14 +18,16 @@ import (
 )
 
 const pendingPersonID = "pending/"
+const personReviewKey = "person_access_review"
 
 type personResource struct{ api *client }
 
 type personModel struct {
-	ID          types.String `tfsdk:"id"`
-	Email       types.String `tfsdk:"email"`
-	Groups      types.List   `tfsdk:"groups"`
-	DirectRoles types.Set    `tfsdk:"direct_roles"`
+	ID            types.String `tfsdk:"id"`
+	CreateContext types.String `tfsdk:"create_context"`
+	Email         types.String `tfsdk:"email"`
+	Groups        types.List   `tfsdk:"groups"`
+	DirectRoles   types.Set    `tfsdk:"direct_roles"`
 }
 
 func NewPerson() resource.Resource { return &personResource{} }
@@ -37,6 +39,7 @@ func (r *personResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *personResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{Attributes: map[string]schema.Attribute{
 		"id":           schema.StringAttribute{Computed: true},
+		createContext:  schema.StringAttribute{Computed: true, Description: "Fingerprint of the control plane reviewed for creation."},
 		"email":        schema.StringAttribute{Required: true},
 		"groups":       schema.ListAttribute{Required: true, ElementType: types.StringType},
 		"direct_roles": schema.SetAttribute{Optional: true, Computed: true, ElementType: types.StringType, Validators: []validator.Set{setvalidator.SizeAtLeast(1)}},
@@ -68,13 +71,37 @@ func (r *personResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		}
 	}
 	for _, role := range config.DirectRoles.Elements() {
-		if value := role.(types.String); !value.IsUnknown() && strings.EqualFold(value.ValueString(), "CC-ADMIN") {
-			resp.Diagnostics.AddAttributeError(path.Root("direct_roles"), "Admin access is protected", "Choose a role other than CC-ADMIN.")
+		if value := role.(types.String); !value.IsUnknown() && adminRole(value.ValueString()) {
+			resp.Diagnostics.AddAttributeError(path.Root("direct_roles"), "Admin access is protected", "Choose a role outside CC-ADMIN, ADMIN and USER_ADMIN.")
 		}
 	}
-	if !req.State.Raw.IsNull() {
+	if req.State.Raw.IsNull() {
+		if r.api != nil {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(createContext), types.StringValue(digest(r.api.base)))...)
+		}
+		defaultGroupWarning(&resp.Diagnostics)
+	} else {
 		var prior personModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(createContext), prior.CreateContext)...)
+		if prior.ID.ValueString() == pendingPersonID {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), types.StringUnknown())...)
+			if plan.Groups.IsUnknown() || len(plan.Groups.Elements()) != 0 {
+				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("direct_roles"), types.SetUnknown(types.StringType))...)
+			}
+			resp.Diagnostics.AddWarning("Facets person is pending", "Apply will look for the person. If they are still absent, the binding will stay pending.")
+			defaultGroupWarning(&resp.Diagnostics)
+		} else {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("id"), prior.ID)...)
+			if !plan.Groups.IsUnknown() && len(plan.Groups.Elements()) == 0 {
+				for _, role := range prior.DirectRoles.Elements() {
+					if storedCCAdmin(role.(types.String).ValueString()) {
+						resp.Diagnostics.AddError("Admin access is protected", "Cannot clear groups on a person with stored CC-ADMIN.")
+						break
+					}
+				}
+			}
+		}
 		if !plan.Email.IsUnknown() && !strings.EqualFold(plan.Email.ValueString(), prior.Email.ValueString()) {
 			resp.Diagnostics.AddAttributeError(path.Root("email"), "Person identity changed", "Remove the previous binding safely and import or manage the new person at a separate address.")
 		}
@@ -134,9 +161,19 @@ func (c *client) findUser(ctx context.Context, email string) (document, error) {
 	return user, err
 }
 
-func includesAdmin(roles []string) bool {
-	return slices.ContainsFunc(roles, func(role string) bool { return strings.EqualFold(role, "CC-ADMIN") })
+func defaultGroupWarning(diagnostics *diag.Diagnostics) {
+	diagnostics.AddWarning("First-sign-in access can change", "Applying a new binding replaces DEFAULT_GROUP membership for an eligible first-sign-in user if the planned groups differ.")
 }
+
+func storedCCAdmin(role string) bool { return strings.EqualFold(role, "CC-ADMIN") }
+
+func legacyAdmin(role string) bool {
+	return strings.EqualFold(role, "ADMIN") || strings.EqualFold(role, "USER_ADMIN")
+}
+
+func adminRole(role string) bool { return storedCCAdmin(role) || legacyAdmin(role) }
+
+func includesAdmin(roles []string) bool { return slices.ContainsFunc(roles, adminRole) }
 
 func protectAdminGroup(group document) error {
 	base, ok := group["baseRole"].(string)
@@ -184,6 +221,9 @@ func (c *client) personAccess(ctx context.Context, user document) ([]string, []s
 	roles, err := orderedStrings(user["roles"])
 	if err != nil {
 		return nil, nil, err
+	}
+	if slices.ContainsFunc(roles, legacyAdmin) {
+		return nil, nil, errors.New("cannot manage a person with a stored administrative role")
 	}
 	if len(ids) == 0 && legacy == "" && includesAdmin(roles) {
 		return nil, nil, errors.New("cannot manage a groupless person with direct admin access")
@@ -240,8 +280,11 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 		return nil, err
 	}
 	if len(ids) == 0 {
+		if slices.ContainsFunc(roles, storedCCAdmin) {
+			return nil, errors.New("cannot clear groups on a person with stored CC-ADMIN")
+		}
 		if len(desiredRoles) == 0 || slicesContainBlank(desiredRoles) || includesAdmin(desiredRoles) {
-			return nil, errors.New("provide a nonempty direct role set without CC-ADMIN")
+			return nil, errors.New("provide a nonempty direct role set without administrative roles")
 		}
 	}
 	currentIDs, legacy, err := groupIDs(user)
@@ -275,6 +318,11 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 	}
 	if len(ids) != 0 && len(roles) == 0 {
 		return nil, errors.New("the API requires an existing nonempty roles set for a group binding update")
+	}
+	if len(ids) == 0 {
+		if err := c.checkDirectRoles(ctx, roles, desiredRoles); err != nil {
+			return nil, err
+		}
 	}
 	for key := range user {
 		switch key {
@@ -328,7 +376,11 @@ func (r *personResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.write(ctx, &plan, "", &resp.Diagnostics)
+	if plan.CreateContext.ValueString() != digest(r.api.base) {
+		resp.Diagnostics.AddError("Facets create context changed", "Use the reviewed control plane or review a new plan.")
+		return
+	}
+	r.write(ctx, &plan, "", resp.Private, &resp.Diagnostics)
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		r.api.bindCreate(ctx, resp.Private, &resp.Diagnostics)
@@ -343,14 +395,14 @@ func (r *personResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.write(ctx, &plan, prior.ID.ValueString(), &resp.Diagnostics)
+	r.write(ctx, &plan, prior.ID.ValueString(), resp.Private, &resp.Diagnostics)
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		r.api.bindCreate(ctx, resp.Private, &resp.Diagnostics)
 	}
 }
 
-func (r *personResource) write(ctx context.Context, plan *personModel, id string, diagnostics *diag.Diagnostics) {
+func (r *personResource) write(ctx context.Context, plan *personModel, id string, review privateState, diagnostics *diag.Diagnostics) {
 	var names, roles []string
 	diagnostics.Append(plan.Groups.ElementsAs(ctx, &names, false)...)
 	if len(names) == 0 {
@@ -386,6 +438,17 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 		diagnostics.AddError("Facets person lookup failed", err.Error())
 		return
 	}
+	if !newBinding {
+		saved, diags := review.GetKey(ctx, personReviewKey)
+		diagnostics.Append(diags...)
+		live, err := personAccessDigest(user)
+		if err != nil || string(saved) != live {
+			diagnostics.AddError("Facets person access changed", "Person access changed since the plan or was not reviewed. Refresh and review a new plan.")
+		}
+		if diagnostics.HasError() {
+			return
+		}
+	}
 	ids, err := r.api.desiredGroupIDs(ctx, names)
 	if err != nil {
 		diagnostics.AddError("Facets person binding failed", err.Error())
@@ -410,6 +473,7 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 		return
 	}
 	r.setIdentityAndRoles(ctx, plan, user, actual, diagnostics)
+	savePersonReview(ctx, review, user, diagnostics)
 }
 
 func (r *personResource) setIdentityAndRoles(ctx context.Context, model *personModel, user document, roles []string, diagnostics *diag.Diagnostics) {
@@ -432,17 +496,10 @@ func (r *personResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var user document
-	var err error
 	if model.ID.ValueString() == pendingPersonID {
-		user, err = r.api.findUser(ctx, model.Email.ValueString())
-		if err == nil && user == nil {
-			resp.Diagnostics.AddWarning("Facets person is pending", "The person has not signed in to this control plane.")
-			return
-		}
-	} else {
-		user, err = r.api.userByID(ctx, model.ID.ValueString())
+		return
 	}
+	user, err := r.api.userByID(ctx, model.ID.ValueString())
 	if missing(err) {
 		resp.State.RemoveResource(ctx)
 		return
@@ -471,6 +528,7 @@ func (r *personResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, model)...)
 		r.api.bindCreate(ctx, resp.Private, &resp.Diagnostics)
+		savePersonReview(ctx, resp.Private, user, &resp.Diagnostics)
 	}
 }
 
@@ -503,4 +561,47 @@ func (r *personResource) ImportState(ctx context.Context, req resource.ImportSta
 		return
 	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+func personAccessDigest(user document) (string, error) {
+	ids, legacy, err := groupIDs(user)
+	if err != nil {
+		return "", err
+	}
+	roles, err := orderedStrings(user["roles"])
+	if err != nil {
+		return "", err
+	}
+	return digest([]any{ids, legacy, sortedSet(roles)}), nil
+}
+
+func savePersonReview(ctx context.Context, state privateState, user document, diagnostics *diag.Diagnostics) {
+	if diagnostics.HasError() {
+		return
+	}
+	reviewed, err := personAccessDigest(user)
+	if err != nil {
+		diagnostics.AddError("Cannot record Facets person access", err.Error())
+		return
+	}
+	diagnostics.Append(state.SetKey(ctx, personReviewKey, []byte(reviewed))...)
+}
+
+func (c *client) checkDirectRoles(ctx context.Context, stored, desired []string) error {
+	if !slices.ContainsFunc(desired, func(role string) bool { return !slices.Contains(stored, role) }) {
+		return nil
+	}
+	var catalog []struct{ RoleName string }
+	if err := c.request(ctx, http.MethodGet, rolePath+"/roles", nil, &catalog); err != nil {
+		return err
+	}
+	for _, role := range desired {
+		if slices.Contains(stored, role) {
+			continue
+		}
+		if !slices.ContainsFunc(catalog, func(entry struct{ RoleName string }) bool { return entry.RoleName == role }) {
+			return errors.New("new direct roles must use exact names from the role catalog")
+		}
+	}
+	return nil
 }
