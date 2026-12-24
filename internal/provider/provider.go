@@ -48,7 +48,7 @@ func (p *FacetsProvider) Schema(ctx context.Context, req provider.SchemaRequest,
 		Attributes: map[string]schema.Attribute{
 			"control_plane_url":      schema.StringAttribute{Optional: true, Description: "HTTPS origin of the Facets control plane."},
 			"control_plane_username": schema.StringAttribute{Optional: true, Description: "Username for access resources."},
-			"control_plane_token":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Access token for access resources. If omitted, access resources use the mounted credential file."},
+			"control_plane_token":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Access token for access resources."},
 			"aws": schema.SingleNestedAttribute{
 				Description: "AWS configuration for facets_tekton_action_aws resources. " +
 					"This block is optional and only required when using AWS actions. " +

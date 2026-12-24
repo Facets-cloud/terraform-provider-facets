@@ -1,8 +1,8 @@
 # facets_access_role
 
 Manages a custom role on one Facets control plane. Configure the provider with
-`control_plane_url` (an HTTPS origin) and `control_plane_username`. See the
-[access example](../../examples/access/main.tf).
+`control_plane_url` (an HTTPS origin), `control_plane_username`, and the
+sensitive `control_plane_token`. See the [access example](../../examples/access/main.tf).
 
 | Attribute | Meaning |
 | --- | --- |
@@ -32,28 +32,8 @@ remove stored user role assignments that were inactive because the users
 belonged to groups. Users who received a role only through an environment
 binding may keep an existing console session after permissions change.
 
-## Credentials
-
-On Facets runners, mount a read-only Secret at
-`/files/facets-access/credentials.json` for both plan and apply. Include
-exactly these three fields.
-
-```json
-{
-  "url": "https://control-plane.example.com",
-  "username": "runner@example.com",
-  "token": "<access-token>"
-}
-```
-
-The provider checks that the file URL has the same HTTPS origin as
-`control_plane_url` and that the username matches `control_plane_username`
-exactly. It reads the file directly, so the token does not enter Terraform.
-Mount the credential only for the runner that manages this access.
-
-For other runners, you can set `control_plane_token` directly. An explicit
-token takes precedence over the file. An ordinary sensitive input variable
-can still put its value in saved plans. Use an ephemeral input with Terraform
-1.10+ or OpenTofu 1.11+ and supply it again when applying a saved plan.
-Protect plan and state files because they contain access inventory, including
-names, IDs, scopes and permissions.
+A sensitive token supplied through an ordinary input variable can still be
+stored in a saved plan. The [example](../../examples/access/main.tf) uses an
+ephemeral input, supported by Terraform 1.10+ and OpenTofu 1.11+. Supply the
+token again when applying a saved plan. Protect plan and state files because
+they contain access inventory, including names, IDs, scopes and permissions.

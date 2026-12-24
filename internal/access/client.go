@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"strings"
 	"time"
 )
 
@@ -136,4 +138,37 @@ func (c *client) get(ctx context.Context, base, id string) (document, error) {
 		return nil, errors.New("missing Facets object in API response")
 	}
 	return object, nil
+}
+
+type Config struct {
+	api *client
+}
+
+func NewConfig(raw, username, token types.String) *Config {
+	config := &Config{}
+	endpoint, err := url.Parse(raw.ValueString())
+	user, secret := username.ValueString(), token.ValueString()
+	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
+		endpoint.RawQuery != "" || endpoint.ForceQuery || strings.Contains(raw.ValueString(), "#") ||
+		(endpoint.Path != "" && endpoint.Path != "/") || endpoint.RawPath != "" ||
+		strings.TrimSpace(user) == "" || strings.Contains(user, ":") || strings.TrimSpace(secret) == "" {
+		return config
+	}
+	config.api = &client{
+		base: "https://" + endpoint.Host, user: user, token: secret,
+		http: &http.Client{
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	return config
+}
+
+func configure(data any) *client {
+	if provider, ok := data.(interface{ AccessConfig() *Config }); ok {
+		if config := provider.AccessConfig(); config != nil {
+			return config.api
+		}
+	}
+	return nil
 }
