@@ -1,7 +1,9 @@
 # facets_access_person
 
-Sets access for an existing user on a Facets control plane. If the user has not
-signed in yet, the provider records a pending binding. Each plan shows an
+Sets access for an existing user on a Facets control plane. On Facets runners,
+use the [mounted credential file](access_role.md#credentials).
+
+If the user has not signed in yet, the provider records a pending binding. Each plan shows an
 in-place update and a pending warning. Apply looks up the account and checks
 its access before binding it. The control plane may repair Guest roles during
 that lookup.

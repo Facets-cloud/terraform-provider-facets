@@ -43,6 +43,7 @@ func TestAccessProviderProcess(t *testing.T) {
 }
 
 type accessFixture struct {
+	requests    int
 	mu          sync.Mutex
 	role        map[string]any
 	groups      map[string]map[string]any
@@ -90,6 +91,7 @@ func newAccessFixture() *accessFixture {
 func (f *accessFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requests++
 	user, token, ok := r.BasicAuth()
 	if !ok || user != "runner@example.test" || token != "test-access-token" {
 		http.Error(w, "test-access-token", http.StatusUnauthorized)
@@ -184,6 +186,11 @@ type accessCLI struct {
 
 func newAccessCLI(t *testing.T, fixture *accessFixture) accessCLI {
 	t.Helper()
+	return newAccessCLIWithBinary(t, fixture, "")
+}
+
+func newAccessCLIWithBinary(t *testing.T, fixture *accessFixture, testBinary string) accessCLI {
+	t.Helper()
 	if os.Getenv("TF_ACC") != "1" {
 		t.Skip("set TF_ACC=1 to run the access CLI test")
 	}
@@ -210,9 +217,11 @@ func newAccessCLI(t *testing.T, fixture *accessFixture) accessCLI {
 	if err := os.MkdirAll(bin, 0700); err != nil {
 		t.Fatal(err)
 	}
-	testBinary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
+	if testBinary == "" {
+		testBinary, err = os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
 	write(filepath.Join(bin, "terraform-provider-facets_v0.0.1"),

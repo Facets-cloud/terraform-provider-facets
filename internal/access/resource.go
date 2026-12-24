@@ -79,14 +79,11 @@ func (r *accessResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 }
 
 func (r *accessResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	r.api = configure(req.ProviderData)
-	if req.ProviderData != nil && r.api == nil {
-		missingConfiguration(&resp.Diagnostics)
-	}
+	r.api = configure(req.ProviderData, &resp.Diagnostics)
 }
 
 func missingConfiguration(diagnostics *diag.Diagnostics) {
-	diagnostics.AddError("Access provider configuration required", "Set control_plane_url to an HTTPS origin and supply a known control_plane_username and control_plane_token.")
+	diagnostics.AddError("Access provider configuration required", "Set control_plane_url to an HTTPS origin and supply a known control_plane_username. Use control_plane_token or the mounted credential file.")
 }
 
 func (r *accessResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

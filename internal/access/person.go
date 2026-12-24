@@ -47,10 +47,7 @@ func (r *personResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 }
 
 func (r *personResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	r.api = configure(req.ProviderData)
-	if req.ProviderData != nil && r.api == nil {
-		missingConfiguration(&resp.Diagnostics)
-	}
+	r.api = configure(req.ProviderData, &resp.Diagnostics)
 }
 
 func (r *personResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {

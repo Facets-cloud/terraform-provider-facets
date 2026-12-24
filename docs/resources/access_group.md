@@ -1,7 +1,8 @@
 # facets_access_group
 
 Manages a user group on one Facets control plane. Configure the provider with
-`control_plane_url`, `control_plane_username`, and `control_plane_token`.
+`control_plane_url` and `control_plane_username`. On Facets runners, use the
+[mounted credential file](access_role.md#credentials).
 
 | Attribute | Meaning |
 | --- | --- |

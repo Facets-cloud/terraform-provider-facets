@@ -14,12 +14,6 @@ variable "control_plane_username" {
   type = string
 }
 
-variable "control_plane_token" {
-  type      = string
-  sensitive = true
-  ephemeral = true
-}
-
 variable "permission_keys" {
   type = set(string)
 }
@@ -47,7 +41,7 @@ variable "person_email" {
 provider "facets" {
   control_plane_url      = var.control_plane_url
   control_plane_username = var.control_plane_username
-  control_plane_token    = var.control_plane_token
+  # Facets runners mount /files/facets-access/credentials.json for plan and apply.
 }
 
 resource "facets_access_role" "reader" {
