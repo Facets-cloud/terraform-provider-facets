@@ -2,7 +2,9 @@ package access
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,15 +21,18 @@ import (
 
 const pendingPersonID = "pending/"
 const personReviewKey = "person_access_review"
+const personTargetsKey = "person_target_groups"
+const personTargetsAttribute = "reviewed_groups"
 
 type personResource struct{ api *client }
 
 type personModel struct {
-	ID            types.String `tfsdk:"id"`
-	CreateContext types.String `tfsdk:"create_context"`
-	Email         types.String `tfsdk:"email"`
-	Groups        types.List   `tfsdk:"groups"`
-	DirectRoles   types.Set    `tfsdk:"direct_roles"`
+	ID             types.String `tfsdk:"id"`
+	CreateContext  types.String `tfsdk:"create_context"`
+	ReviewedGroups types.List   `tfsdk:"reviewed_groups"`
+	Email          types.String `tfsdk:"email"`
+	Groups         types.List   `tfsdk:"groups"`
+	DirectRoles    types.Set    `tfsdk:"direct_roles"`
 }
 
 func NewPerson() resource.Resource { return &personResource{} }
@@ -38,11 +43,12 @@ func (r *personResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *personResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{Attributes: map[string]schema.Attribute{
-		"id":           schema.StringAttribute{Computed: true},
-		createContext:  schema.StringAttribute{Computed: true, Description: "Fingerprint of the control plane reviewed for creation."},
-		"email":        schema.StringAttribute{Required: true},
-		"groups":       schema.ListAttribute{Required: true, ElementType: types.StringType},
-		"direct_roles": schema.SetAttribute{Optional: true, Computed: true, ElementType: types.StringType, Validators: []validator.Set{setvalidator.SizeAtLeast(1)}},
+		"id":                   schema.StringAttribute{Computed: true},
+		createContext:          schema.StringAttribute{Computed: true, Description: "Fingerprint of the control plane reviewed for creation."},
+		personTargetsAttribute: schema.ListAttribute{Computed: true, ElementType: types.StringType, Description: "Fingerprints of the destination groups reviewed for a binding change."},
+		"email":                schema.StringAttribute{Required: true},
+		"groups":               schema.ListAttribute{Required: true, ElementType: types.StringType},
+		"direct_roles":         schema.SetAttribute{Optional: true, Computed: true, ElementType: types.StringType, Validators: []validator.Set{setvalidator.SizeAtLeast(1)}},
 	}}
 }
 
@@ -79,6 +85,7 @@ func (r *personResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		if r.api != nil {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(createContext), types.StringValue(digest(r.api.base)))...)
 		}
+		r.planTargets(ctx, resp, plan.Groups)
 		defaultGroupWarning(&resp.Diagnostics)
 	} else {
 		var prior personModel
@@ -102,10 +109,65 @@ func (r *personResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 				}
 			}
 		}
+		var roles types.Set
+		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("direct_roles"), &roles)...)
+		if prior.ID.ValueString() == pendingPersonID || !plan.Groups.Equal(prior.Groups) ||
+			!plan.Email.Equal(prior.Email) || !roles.Equal(prior.DirectRoles) {
+			r.planTargets(ctx, resp, plan.Groups)
+		} else {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(personTargetsAttribute), prior.ReviewedGroups)...)
+		}
 		if !plan.Email.IsUnknown() && !strings.EqualFold(plan.Email.ValueString(), prior.Email.ValueString()) {
 			resp.Diagnostics.AddAttributeError(path.Root("email"), "Person identity changed", "Remove the previous binding safely and import or manage the new person at a separate address.")
 		}
 	}
+}
+
+func (r *personResource) planTargets(ctx context.Context, resp *resource.ModifyPlanResponse, groups types.List) {
+	if r.api == nil || resp.Diagnostics.HasError() {
+		return
+	}
+	targets := make(map[string]string)
+	fingerprints := types.ListUnknown(types.StringType)
+	if !groups.IsUnknown() {
+		pins := make([]attr.Value, 0, len(groups.Elements()))
+		for _, element := range groups.Elements() {
+			pin := types.StringUnknown()
+			name := element.(types.String)
+			if !name.IsUnknown() && !name.IsNull() {
+				group, err := r.api.findGroup(ctx, name.ValueString())
+				if err != nil && !missing(err) {
+					resp.Diagnostics.AddError("Reviewing Facets target groups failed", err.Error())
+					return
+				}
+				if err == nil && group["groupName"] == name.ValueString() {
+					hash := digest(group["id"])
+					targets[name.ValueString()] = hash
+					pin = types.StringValue(hash)
+				}
+			}
+			pins = append(pins, pin)
+		}
+		fingerprints = types.ListValueMust(types.StringType, pins)
+	}
+	reviewed, _ := json.Marshal(targets)
+	resp.Diagnostics.Append(resp.Private.SetKey(ctx, personTargetsKey, reviewed)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root(personTargetsAttribute), fingerprints)...)
+	if groups.IsUnknown() || len(groups.Elements()) != 0 {
+		resp.Diagnostics.AddWarning("Facets target groups reviewed", "If apply reports that a group fingerprint changed, review a new plan before retrying.")
+	}
+}
+
+func plannedTargetPins(plan personModel) map[string]string {
+	targets := make(map[string]string)
+	names := plan.Groups.Elements()
+	for i, element := range plan.ReviewedGroups.Elements() {
+		pin := element.(types.String)
+		if i < len(names) && !pin.IsUnknown() && !pin.IsNull() {
+			targets[names[i].(types.String).ValueString()] = pin.ValueString()
+		}
+	}
+	return targets
 }
 
 func guestRoles() types.Set {
@@ -253,13 +315,17 @@ func (c *client) personAccess(ctx context.Context, user document) ([]string, []s
 	return names, roles, nil
 }
 
-func (c *client) desiredGroupIDs(ctx context.Context, names []string) ([]string, error) {
+func (c *client) desiredGroupIDs(ctx context.Context, names []string, targets map[string]string) ([]string, error) {
 	ids := make([]string, 0, len(names))
 	for _, name := range names {
 		if strings.EqualFold(name, "admins") {
 			return nil, errors.New("cannot assign a person to the admins group")
 		}
 		group, err := c.findGroup(ctx, name)
+		if pin := targets[name]; pin != "" && (missing(err) || err == nil &&
+			(group["groupName"] != name || digest(group["id"]) != pin)) {
+			return nil, errors.New("a target group changed identity since planning; review a new plan")
+		}
 		if missing(err) || err == nil && group["groupName"] != name {
 			return nil, errors.New("group name was not found with that spelling; release the group first")
 		}
@@ -309,6 +375,15 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 		if !firstSignInGroups || hasOtherRole {
 			return nil, errors.New("live access differs from the plan; import the person by user ID to review access changes")
 		}
+		if len(effectiveIDs) == 1 {
+			group, err := c.groupByID(ctx, effectiveIDs[0])
+			if err != nil {
+				return nil, err
+			}
+			if !bootstrapDefaultGroup(group) {
+				return nil, errors.New("DEFAULT_GROUP no longer has its bootstrap access; import the person by user ID to review access changes")
+			}
+		}
 		if len(ids) != 0 && len(roles) == 0 {
 			// The user update API requires a role even when groups supply the effective grants.
 			roles = []string{guestRole}
@@ -349,7 +424,7 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 	}
 	stored, err := c.userByID(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("write succeeded but readback failed; access may already be stored. Check the person's access before retrying: %w", err)
 	}
 	actualIDs, actualLegacy, err := groupIDs(stored)
 	if err != nil {
@@ -369,6 +444,23 @@ func (c *client) bindPerson(ctx context.Context, user document, ids, desiredRole
 	return stored, nil
 }
 
+func bootstrapDefaultGroup(group document) bool {
+	if group["groupName"] != "DEFAULT_GROUP" || group["baseRole"] != "VIEWER" {
+		return false
+	}
+	for _, field := range append(slices.Clone(scopeFields), "additionalRoles") {
+		values, err := orderedStrings(group[field])
+		if err != nil || len(values) != 0 {
+			return false
+		}
+	}
+	if group["clusterRoleBindings"] == nil {
+		return true
+	}
+	bindings, ok := group["clusterRoleBindings"].(map[string]any)
+	return ok && len(bindings) == 0
+}
+
 func (r *personResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	r.api.checkEndpoint(ctx, resp.Private, &resp.Diagnostics)
 	var plan personModel
@@ -376,11 +468,11 @@ func (r *personResource) Create(ctx context.Context, req resource.CreateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.CreateContext.ValueString() != digest(r.api.base) {
+	if plan.CreateContext.ValueString() != digest(r.api.base) || plan.ReviewedGroups.IsNull() {
 		resp.Diagnostics.AddError("Facets create context changed", "Use the reviewed control plane or review a new plan.")
 		return
 	}
-	r.write(ctx, &plan, "", resp.Private, &resp.Diagnostics)
+	r.write(ctx, &plan, "", plannedTargetPins(plan), resp.Private, &resp.Diagnostics)
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		r.api.bindCreate(ctx, resp.Private, &resp.Diagnostics)
@@ -395,14 +487,32 @@ func (r *personResource) Update(ctx context.Context, req resource.UpdateRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.write(ctx, &plan, prior.ID.ValueString(), resp.Private, &resp.Diagnostics)
+	rawTargets, diags := req.Private.GetKey(ctx, personTargetsKey)
+	resp.Diagnostics.Append(diags...)
+	var targets map[string]string
+	if len(rawTargets) == 0 || json.Unmarshal(rawTargets, &targets) != nil || plan.ReviewedGroups.IsNull() {
+		resp.Diagnostics.AddError("Facets target groups were not reviewed", "Refresh and review a new plan.")
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for name, fingerprint := range plannedTargetPins(plan) {
+		if targets[name] != fingerprint {
+			resp.Diagnostics.AddError("Facets target group changed", "A target group changed identity since planning. Refresh and review a new plan.")
+			return
+		}
+	}
+	r.write(ctx, &plan, prior.ID.ValueString(), targets, resp.Private, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, personTargetsKey, nil)...)
+	}
 	if !resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 		r.api.bindCreate(ctx, resp.Private, &resp.Diagnostics)
 	}
 }
 
-func (r *personResource) write(ctx context.Context, plan *personModel, id string, review privateState, diagnostics *diag.Diagnostics) {
+func (r *personResource) write(ctx context.Context, plan *personModel, id string, targets map[string]string, review privateState, diagnostics *diag.Diagnostics) {
 	var names, roles []string
 	diagnostics.Append(plan.Groups.ElementsAs(ctx, &names, false)...)
 	if len(names) == 0 {
@@ -415,8 +525,17 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 	if diagnostics.HasError() {
 		return
 	}
+	ids, err := r.api.desiredGroupIDs(ctx, names, targets)
+	if err != nil {
+		diagnostics.AddError("Facets person binding failed", err.Error())
+		return
+	}
+	pins := make([]attr.Value, 0, len(ids))
+	for _, groupID := range ids {
+		pins = append(pins, types.StringValue(digest(groupID)))
+	}
+	plan.ReviewedGroups = types.ListValueMust(types.StringType, pins)
 	var user document
-	var err error
 	newBinding := id == "" || id == pendingPersonID
 	if newBinding {
 		// Check the signed-in name before the discovery endpoint, which can repair Guest roles.
@@ -449,11 +568,7 @@ func (r *personResource) write(ctx context.Context, plan *personModel, id string
 			return
 		}
 	}
-	ids, err := r.api.desiredGroupIDs(ctx, names)
-	if err != nil {
-		diagnostics.AddError("Facets person binding failed", err.Error())
-		return
-	}
+
 	if user == nil {
 		plan.ID = types.StringValue(pendingPersonID)
 		if len(names) != 0 {

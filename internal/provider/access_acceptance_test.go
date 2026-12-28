@@ -43,16 +43,17 @@ func TestAccessProviderProcess(t *testing.T) {
 }
 
 type accessFixture struct {
-	mu          sync.Mutex
-	role        map[string]any
-	groups      map[string]map[string]any
-	users       map[string]map[string]any
-	current     map[string]any
-	listReads   int
-	writes      int
-	groupPosts  int
-	unclearPost bool
-	loseGroup   bool
+	mu                 sync.Mutex
+	role               map[string]any
+	groups             map[string]map[string]any
+	users              map[string]map[string]any
+	current            map[string]any
+	listReads          int
+	writes             int
+	groupPosts         int
+	unclearPost        bool
+	loseGroup          bool
+	failPersonReadback bool
 }
 
 func fixtureGroup(id, name string) map[string]any {
@@ -159,6 +160,10 @@ func (f *accessFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if strings.HasPrefix(r.URL.Path, "/cc-ui/v1/users/") {
+		if f.failPersonReadback && f.writes != 0 {
+			http.Error(w, "test-access-token", 503)
+			return
+		}
 		if user := f.users[strings.TrimPrefix(r.URL.Path, "/cc-ui/v1/users/")]; user != nil {
 			send(user)
 			return
@@ -538,12 +543,13 @@ func TestAccAccessFailedCreate(t *testing.T) {
 
 func TestAccAccessPersonCreateChecksLiveAccess(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		groups     []string
-		legacy     string
-		roles      []string
-		wantWrites int
-		wantImport bool
+		name              string
+		groups            []string
+		legacy            string
+		roles             []string
+		wantWrites        int
+		wantImport        bool
+		customizedDefault bool
 	}{
 		{name: "existing group access requires import", groups: []string{"group-a", "group-b"}, roles: []string{"VIEWER"}, wantImport: true},
 		{name: "existing direct access requires import", roles: []string{"VIEWER"}, wantImport: true},
@@ -551,10 +557,14 @@ func TestAccAccessPersonCreateChecksLiveAccess(t *testing.T) {
 		{name: "first sign-in without a group", roles: []string{"CC-GUEST"}, wantWrites: 1},
 		{name: "first sign-in with no stored roles", wantWrites: 1},
 		{name: "first sign-in with the default group", legacy: "default", roles: []string{"CC-GUEST"}, wantWrites: 1},
+		{name: "customized default group requires import", legacy: "default", roles: []string{"CC-GUEST"}, customizedDefault: true, wantImport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newAccessFixture()
-			fixture.groups["default"] = fixtureGroup("default", "DEFAULT_GROUP")
+			fixture.groups["default"] = map[string]any{"id": "default", "groupName": "DEFAULT_GROUP", "baseRole": "VIEWER"}
+			if tc.customizedDefault {
+				fixture.groups["default"]["stackNames"] = []string{"different-project"}
+			}
 			user := fixtureUser("user-a", "member@example.test", tc.groups, tc.roles)
 			if tc.legacy != "" {
 				user["groupId"] = tc.legacy
@@ -570,7 +580,7 @@ resource "facets_access_person" "member" {
 			cli.run(t, 0, "init")
 			if tc.wantImport {
 				output := cli.run(t, 1, "apply", "-auto-approve")
-				if !strings.Contains(output, "import the person by user ID") {
+				if !strings.Contains(strings.Join(strings.Fields(output), " "), "import the person by user ID") {
 					t.Fatalf("expected an import diagnostic\n%s", output)
 				}
 			} else {

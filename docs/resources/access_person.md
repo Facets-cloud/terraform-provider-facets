@@ -9,9 +9,10 @@ that lookup.
 When you first manage an existing user, matching access needs no write. The
 provider can apply changes straight away if the user has only first-sign-in
 access. This means no group or only `DEFAULT_GROUP`, and no direct role other
-than `CC-GUEST`. Apply replaces `DEFAULT_GROUP` membership with the planned
-group list when the lists differ. For any other change, import the person by
-user ID so the plan shows which access will change.
+than `CC-GUEST`. Apply can replace `DEFAULT_GROUP` membership only while the
+group still has its original Viewer role, unrestricted scopes, and no
+additional or environment roles. If the default group has been customized,
+import the person by user ID to review the access change.
 
 | Attribute | Meaning |
 | --- | --- |
@@ -20,6 +21,7 @@ user ID so the plan shows which access will change.
 | `direct_roles` | Optional set of role names when `groups = []`. Defaults to Guest in that case. With nonempty groups, leave this unset so the provider can report the stored roles. |
 | `id` | Computed. The user's control-plane ID once the account exists. |
 | `create_context` | Computed fingerprint of the control plane reviewed for a new binding. |
+| `reviewed_groups` | Computed fingerprints of the destination groups known during planning. |
 
 Release the groups before binding a person to them. Use resource references in
 `groups` when Terraform manages those groups in the same configuration.
@@ -44,8 +46,12 @@ It also refuses to clear a grouped person's memberships while they have
 Before updating an existing binding, the provider checks that the live group
 memberships and stored roles still match the reviewed plan. Group grants can
 change independently of the binding. Review the groups' own plans when their
-access changes. The final read and update are separate API requests. Use one
-writer per user because a simultaneous edit can be lost.
+access changes. If a group name now refers to a different group than it did
+when you planned, review a new plan before applying. Groups that do not exist
+at plan time can be created in the same apply. The final read and update are
+separate API requests. Use one writer per user because a simultaneous edit
+can be lost. If the update succeeds and the provider cannot read it back,
+check the person's access in Facets before retrying.
 
 Some invalid legacy records, such as a null membership or a reference to a
 deleted group, require repair in Facets before import. If a group name is
