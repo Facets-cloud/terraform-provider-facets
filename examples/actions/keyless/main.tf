@@ -1,8 +1,9 @@
 # Actions that call a cloud without a stored key. The module trusts the actions
 # identity in its own cloud account, and the step exchanges the mounted token.
 #
-# The account link must already have created the GCP pool provider or the AWS
-# IAM OIDC provider, accepting the audience "facets-actions".
+# For AWS and GCP, the account link must already have created the IAM OIDC
+# provider or the pool provider, accepting the audience "facets-actions". Azure
+# needs no such setup: its trust is entirely in this module.
 
 terraform {
   required_providers {
@@ -15,7 +16,14 @@ terraform {
     google = {
       source = "hashicorp/google"
     }
+    azurerm = {
+      source = "hashicorp/azurerm"
+    }
   }
+}
+
+provider "azurerm" {
+  features {}
 }
 
 data "facets_actions_identity" "this" {}
@@ -29,6 +37,9 @@ locals {
   gcp_audience = jsondecode(var.gcp_credential_config).audience
   pool_path    = regex("^//(.*)/providers/", local.gcp_audience)[0]
   principal    = "principal://${local.pool_path}/subject/${local.id.subject}"
+
+  azure_audience   = "api://AzureADTokenExchange"
+  azure_token_path = "/var/run/secrets/facets/azure/token"
 }
 
 # --- AWS --------------------------------------------------------------------
@@ -119,6 +130,79 @@ resource "facets_actions" "list_bucket" {
       printf '%s' "$GCP_CREDENTIAL_CONFIG" > /tmp/gcp.json
       export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/tmp/gcp.json
       gcloud storage ls "gs://$BUCKET"
+    EOT
+  }]
+}
+
+# --- Azure ------------------------------------------------------------------
+
+resource "azurerm_user_assigned_identity" "stop_postgres" {
+  name                = "facets-action-stop-${var.azure_postgres_name}"
+  resource_group_name = var.azure_resource_group
+  location            = var.azure_location
+}
+
+resource "azurerm_federated_identity_credential" "stop_postgres" {
+  name                      = "facets-actions"
+  user_assigned_identity_id = azurerm_user_assigned_identity.stop_postgres.id
+  issuer                    = local.id.issuer
+  subject                   = local.id.subject
+  audience                  = [local.azure_audience]
+}
+
+data "azurerm_postgresql_flexible_server" "this" {
+  name                = var.azure_postgres_name
+  resource_group_name = var.azure_resource_group
+}
+
+resource "azurerm_role_definition" "stop_postgres" {
+  name  = "facets-action-stop-${var.azure_postgres_name}"
+  scope = data.azurerm_postgresql_flexible_server.this.id
+  permissions {
+    actions = [
+      "Microsoft.DBforPostgreSQL/flexibleServers/read",
+      "Microsoft.DBforPostgreSQL/flexibleServers/stop/action",
+    ]
+  }
+}
+
+resource "azurerm_role_assignment" "stop_postgres" {
+  scope              = data.azurerm_postgresql_flexible_server.this.id
+  role_definition_id = azurerm_role_definition.stop_postgres.role_definition_resource_id
+  principal_id       = azurerm_user_assigned_identity.stop_postgres.principal_id
+}
+
+resource "facets_actions" "stop_azure_postgres" {
+  name                 = "Stop Azure Database"
+  cloud_action         = true
+  facets_resource_name = var.instance_name
+  facets_environment   = local.environment
+  facets_resource      = { kind = "postgres" }
+
+  # Azure accepts only its own audience, so the step needs a second token.
+  extra_audiences = [{
+    audience   = local.azure_audience
+    token_path = local.azure_token_path
+  }]
+
+  steps = [{
+    name  = "stop"
+    image = "mcr.microsoft.com/azure-cli:2.64.0"
+    env = {
+      AZURE_CLIENT_ID            = azurerm_user_assigned_identity.stop_postgres.client_id
+      AZURE_TENANT_ID            = azurerm_user_assigned_identity.stop_postgres.tenant_id
+      AZURE_FEDERATED_TOKEN_FILE = local.azure_token_path
+      SERVER_ID                  = data.azurerm_postgresql_flexible_server.this.id
+    }
+    script = <<-EOT
+      #!/bin/bash
+      set -e
+      az login --service-principal \
+        --username "$AZURE_CLIENT_ID" \
+        --tenant "$AZURE_TENANT_ID" \
+        --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")" \
+        --output none
+      az postgres flexible-server stop --ids "$SERVER_ID"
     EOT
   }]
 }

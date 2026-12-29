@@ -123,7 +123,10 @@ func (d *ActionsIdentityDataSource) Read(ctx context.Context, req datasource.Rea
 		if strings.EqualFold(strings.TrimSuffix(issuer, "/"), shared) {
 			resp.Diagnostics.AddError("Token issuer is shared between clusters",
 				fmt.Sprintf("The cluster's issuer %s is used by other clusters too, and any of them could "+
-					"issue a token for %s. Do not trust it; use a stored key for this target.", issuer, subject))
+					"issue a token for %s. A cloud that trusts it would trust them all, so keyless access is not "+
+					"possible from this control plane. Options: run the control plane on a cluster with its own "+
+					"public issuer (EKS and GKE have one), or see the legacy section of the facets_actions "+
+					"documentation.", issuer, subject))
 			return
 		}
 	}

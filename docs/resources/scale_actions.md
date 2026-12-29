@@ -17,13 +17,15 @@ The resource creates two Tekton **Tasks** in the `tekton-pipelines` namespace (o
 
 Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. The provider also orders its writes so that no failure leaves a scale-down Task without its scale-up: it creates and updates the scale-up first, and deletes the scale-down first, then the scale-up, then the credentials Secret, stopping at the first failure so a retry picks up where it left off.
 
-Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same credentials mechanism. One credentials Secret, `facets-action-creds-scale-<hash>` (the `facets-action-creds-` prefix is the only Secret name release pods may write), is shared by both Tasks and deleted with them. It is also deleted when an update resolves no credentials, so old ones do not linger, and when a failed create leaves no Task behind that uses it.
+Everything else works as in [`facets_actions`](actions.md): the same step schema, the same generated labels, the same `cloud_action` semantics, and the same [identity tokens](actions.md#identity-tokens), so steps [call a cloud without a key](actions.md#calling-a-cloud-without-a-key) in the same way.
+
+If `credentials` are supplied, one Secret, `facets-action-creds-scale-<hash>` (the `facets-action-creds-` prefix is the only Secret name release pods may write), is shared by both Tasks and deleted with them. It is also deleted when an update resolves no credentials, so old ones do not linger, and when a failed create leaves no Task behind that uses it.
 
 ## Writing the steps
 
 - **Scale-down must record whatever scale-up needs to restore.** Nothing is passed between the two runs, so store it on the workload itself — for example the previous replica count in an annotation — and have scale-up read it back.
 - **Both must be idempotent.** A failed scale is retried by re-running every Task, including those that already succeeded. A scale-down run twice must not overwrite what the first run recorded, and a scale-up may run against something that was never scaled down.
-- **No kubeconfig or cloud login is injected.** Steps run with the Tekton pod's service account. Anything else comes from `credentials`, supplied by the module, exactly as for `facets_actions`.
+- **No kubeconfig or cloud login is injected.** Steps run with the Tekton pod's service account. For AWS, GCP or Azure, exchange the mounted identity token [as in `facets_actions`](actions.md#calling-a-cloud-without-a-key).
 - **There are no params.** The control plane passes none; put fixed values in each step's `env`.
 
 ## Example
@@ -96,7 +98,7 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 - `namespace` — defaults to `tekton-pipelines`. Changing it forces replacement.
 - `cloud_action` — defaults to `false`. Sets the `cloud_action` label on both Tasks, as on `facets_actions`.
 - `labels` — extra labels for both Tasks, merged with the generated ones, which win on conflict. Sanitized as on `facets_actions`. `facets.cloud/release-type` is rejected.
-- `credentials` — sensitive map, written to the shared Secret and attached to every step with `envFrom`. Same sources, precedence and state caveat as [`facets_actions`](actions.md#supplying-credentials).
+- `credentials` — sensitive map, written to the shared Secret and attached to every step with `envFrom`. **Not recommended for cloud keys**; same sources, precedence and state caveat as [`facets_actions`](actions.md#legacy-stored-keys-not-recommended).
 - `extra_audiences` — list of `{ audience, token_path }`, additional identity tokens for targets such as Azure. See [Identity tokens](actions.md#identity-tokens).
 
 ## Attribute reference

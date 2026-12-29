@@ -99,11 +99,12 @@ func (r *FacetsActionsResource) Metadata(ctx context.Context, req resource.Metad
 func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages a Tekton Task for a Facets action, for any cloud or none.\n\n" +
-			"Cloud credentials are not configured here and never pass through Terraform. The provider " +
-			"reads them from its own environment (variables prefixed `" + credentials.EnvPrefix + "`), " +
-			"writes them to a Kubernetes Secret, and attaches that Secret to every step with `envFrom`, " +
-			"so each key arrives as an environment variable under its own name. Nothing sensitive is " +
-			"written to Terraform state, the plan file, or the rendered Task.",
+			"An action calls AWS, GCP or Azure without a stored key: every step has a short-lived " +
+			"identity token, which the script exchanges for temporary cloud credentials. The module " +
+			"creates the trust from the `facets_actions_identity` data source.\n\n" +
+			"Stored keys are a legacy path, for targets that cannot accept an OIDC token. They come from " +
+			"`credentials` or from variables prefixed `" + credentials.EnvPrefix + "` in the provider's " +
+			"environment, and reach the steps through a Kubernetes Secret.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description: "Resource identifier, in the form <namespace>/<task_name>",
@@ -209,14 +210,12 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 				Computed:    true,
 			},
 			"credentials": schema.MapAttribute{
-				Description: "Cloud credentials as name => value, which the provider writes to a " +
-					"Kubernetes Secret and attaches to every step with envFrom. Opaque to the " +
-					"provider: whatever keys are supplied arrive in the pod under the same names, so " +
-					"AWS keys, an Azure service principal and a GCP service account all work here.\n\n" +
-					"Intended for wiring a cloud_account input directly, e.g. " +
-					"AZURE_CLIENT_SECRET = var.inputs.cloud_account.attributes.client_secret.\n\n" +
-					"Intended to be set by the MODULE from its own cloud_account input, not by whoever " +
-					"configures the resource, so no credential field appears in the blueprint spec.\n\n" +
+				Description: "Not recommended for cloud keys: use the facets_actions_identity data source " +
+					"for AWS, GCP and Azure. Needed for targets that cannot accept an OIDC token.\n\n" +
+					"Secret values as name => value, which the provider writes to a Kubernetes Secret and " +
+					"attaches to every step with envFrom, under the same names. Set by the MODULE from its " +
+					"own inputs, not by whoever configures the resource, so no credential field appears in " +
+					"the blueprint spec.\n\n" +
 					"Values do NOT appear in the rendered Task -- it carries only a secretRef. They ARE " +
 					"persisted in Terraform state, because a resource attribute always is before " +
 					"Terraform 1.11's write-only arguments; on 1.11+ this attribute should become " +
@@ -226,8 +225,8 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 				ElementType: types.StringType,
 			},
 			"credentials_secret": schema.StringAttribute{
-				Description: "Name of the Secret the provider maintains for this environment and " +
-					"attaches to every step. The name only -- never the credential values.",
+				Description: "Name of this action's credentials Secret, set even when no credentials are " +
+					"supplied and no Secret exists. The name only -- never the credential values.",
 				Computed: true,
 			},
 			"extra_audiences": extraAudiencesAttribute(),
@@ -258,14 +257,14 @@ func actionStepsAttribute() schema.ListNestedAttribute {
 					Required: true,
 				},
 				"script": schema.StringAttribute{
-					Description: "Script to run. Credentials arrive as environment variables, so " +
-						"a cloud login is just the usual command for that cloud.",
+					Description: "Script to run. To call a cloud, exchange the mounted identity token " +
+						"(see facets_actions_identity) for temporary credentials.",
 					Required: true,
 				},
 				"env": schema.MapAttribute{
 					Description: "Non-sensitive environment variables as name => value, emitted in " +
 						"sorted key order. These appear verbatim in the Task, so never put a " +
-						"credential here -- credentials come from the environment automatically.",
+						"secret here.",
 					Optional:    true,
 					ElementType: types.StringType,
 				},

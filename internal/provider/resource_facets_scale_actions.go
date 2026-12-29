@@ -113,8 +113,8 @@ func (r *FacetsScaleActionsResource) Schema(ctx context.Context, req resource.Sc
 			"including those that already succeeded, and a scale-up may run against something that " +
 			"was never scaled down.\n" +
 			"- **No kubeconfig or cloud login is injected.** The steps run with the Tekton pod's " +
-			"service account; anything else comes from `credentials`, supplied by the module, exactly " +
-			"as for facets_actions.\n" +
+			"service account; to call a cloud they exchange the mounted identity token, exactly as for " +
+			"facets_actions.\n" +
 			"- There are no params: the control plane passes none.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -197,7 +197,8 @@ func (r *FacetsScaleActionsResource) Schema(ctx context.Context, req resource.Sc
 				Validators:  []validator.Map{noReservedLabels{}},
 			},
 			"credentials": schema.MapAttribute{
-				Description: "Credentials as name => value, written to one Kubernetes Secret attached to " +
+				Description: "Not recommended for cloud keys: use the facets_actions_identity data source. " +
+					"Secret values as name => value, written to one Kubernetes Secret attached to " +
 					"every step of both Tasks with envFrom. Same sources, precedence and state caveat " +
 					"as facets_actions' `credentials`.",
 				Optional:    true,

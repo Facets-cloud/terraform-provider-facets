@@ -1,10 +1,16 @@
-# One resource type, three clouds. The provider is given no cloud configuration
-# at all -- credentials reach the pod from the runner's environment, via a Secret
-# the provider maintains, so nothing sensitive passes through Terraform.
+# LEGACY: stored keys. Not recommended for AWS, GCP or Azure: use ../keyless.
+# Kept for modules that still pass keys, and as the pattern for targets that
+# cannot accept an OIDC token (OVHcloud, UpCloud and others).
+#
+# The keys come from the runner's environment and reach the pod through a Secret
+# the provider maintains, so they do not pass through Terraform. A Facets control
+# plane does not set these variables by default.
 #
 #   export FACETS_ACTION_CRED_AWS_ACCESS_KEY_ID=...
+#   export FACETS_ACTION_CRED_AWS_SECRET_ACCESS_KEY=...
+#   export FACETS_ACTION_CRED_AZURE_CLIENT_ID=...
 #   export FACETS_ACTION_CRED_AZURE_CLIENT_SECRET=...
-#   export FACETS_ACTION_CRED_GOOGLE_APPLICATION_CREDENTIALS=/creds.json
+#   export FACETS_ACTION_CRED_AZURE_TENANT_ID=...
 
 terraform {
   required_providers {
@@ -79,8 +85,8 @@ resource "facets_actions" "stop_flexible_server" {
   }]
 }
 
-# No cloud credentials needed: the pod's own service account is enough, so the
-# provider attaches no Secret and cloud_action stays false.
+# Needs no cloud credentials: the pod's own service account is enough, so
+# cloud_action stays false.
 resource "facets_actions" "restart_deployment" {
   name        = "Restart Service"
   description = "Rolling restart of the deployment"
