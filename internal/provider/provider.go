@@ -3,6 +3,8 @@ package provider
 import (
 	"context"
 
+	"github.com/facets-cloud/terraform-provider-facets/internal/access"
+
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -17,7 +19,11 @@ type FacetsProvider struct {
 }
 
 type FacetsProviderModel struct {
-	AWS types.Object `tfsdk:"aws"`
+	AWS                  types.Object `tfsdk:"aws"`
+	ControlPlaneURL      types.String `tfsdk:"control_plane_url"`
+	ControlPlaneUsername types.String `tfsdk:"control_plane_username"`
+	ControlPlaneToken    types.String `tfsdk:"control_plane_token"`
+	accessConfig         *access.Config
 }
 
 type ProviderAWSConfig struct {
@@ -40,6 +46,9 @@ func (p *FacetsProvider) Schema(ctx context.Context, req provider.SchemaRequest,
 	resp.Schema = schema.Schema{
 		Description: "Facets Terraform Provider for creating Tekton actions and other Facets resources",
 		Attributes: map[string]schema.Attribute{
+			"control_plane_url":      schema.StringAttribute{Optional: true, Description: "HTTPS origin of the Facets control plane."},
+			"control_plane_username": schema.StringAttribute{Optional: true, Description: "Username for access resources."},
+			"control_plane_token":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Access token for access resources."},
 			"aws": schema.SingleNestedAttribute{
 				Description: "AWS configuration for facets_tekton_action_aws resources. " +
 					"This block is optional and only required when using AWS actions. " +
@@ -94,8 +103,11 @@ func (p *FacetsProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	// Store provider data for resource access
 	// AWS config validation happens in the resource's Configure() method
+	config.accessConfig = access.NewConfig(config.ControlPlaneURL, config.ControlPlaneUsername, config.ControlPlaneToken)
 	resp.ResourceData = &config
 }
+
+func (config *FacetsProviderModel) AccessConfig() *access.Config { return config.accessConfig }
 
 func (p *FacetsProvider) Resources(ctx context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
@@ -103,6 +115,9 @@ func (p *FacetsProvider) Resources(ctx context.Context) []func() resource.Resour
 		NewTektonActionAWSResource,
 		NewFacetsActionsResource,
 		NewFacetsScaleActionsResource,
+		access.NewRole,
+		access.NewGroup,
+		access.NewPerson,
 	}
 }
 
