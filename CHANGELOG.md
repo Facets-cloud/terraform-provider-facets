@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`facets_actions_identity`** data source — the OIDC identity actions run as (`issuer`, `subject`, `audience`, `token_path`, `jwks_uri`, `aws_role_arn`), for modules to build their cloud's trust without a stored key. Needs a control plane that sets `FACETS_ACTIONS_SA_NAME` and `FACETS_ACTIONS_NAMESPACE`.
+- **Identity tokens on every `facets_actions` and `facets_scale_actions` step**: audience `facets-actions`, and `facets-gcp-wif` for GCP pools already linked. `extra_audiences` adds more, e.g. for Azure. **Existing actions show an in-place update on the first plan after upgrading.**
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
 
   **Pairing is enforced, not documented.** Both `scale_down` and `scale_up` are required, so a module cannot ship a scale-down without the scale-up that undoes it. Writes are ordered so no failure leaves a scale-down Task on its own: create and update touch the scale-up first (a failed scale-down create rolls the scale-up back), and delete removes the scale-down first, the scale-up only once it is gone, and the shared Secret last.

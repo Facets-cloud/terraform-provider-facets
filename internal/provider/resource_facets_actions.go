@@ -10,6 +10,7 @@ import (
 	"github.com/facets-cloud/terraform-provider-facets/internal/provider/tekton"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -87,6 +88,8 @@ type FacetsActionsResourceModel struct {
 	TaskName           types.String `tfsdk:"task_name"`
 	Credentials        types.Map    `tfsdk:"credentials"`
 	CredentialsSecret  types.String `tfsdk:"credentials_secret"`
+	ExtraAudiences     types.List   `tfsdk:"extra_audiences"`
+	TokenMounts        types.Map    `tfsdk:"token_mounts"`
 }
 
 func (r *FacetsActionsResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -227,6 +230,8 @@ func (r *FacetsActionsResource) Schema(ctx context.Context, req resource.SchemaR
 					"attaches to every step. The name only -- never the credential values.",
 				Computed: true,
 			},
+			"extra_audiences": extraAudiencesAttribute(),
+			"token_mounts":    tokenMountsAttribute(),
 		},
 	}
 }
@@ -348,8 +353,8 @@ func credentialsSecretName(taskName string) string {
 	return fmt.Sprintf("%s-%s", credentialsSecretPrefix, taskName)
 }
 
-// ModifyPlan forces an update when the derived Secret name in state no longer
-// matches what the current derivation produces.
+// ModifyPlan plans token_mounts, and forces an update when the derived Secret
+// name in state no longer matches what the current derivation produces.
 //
 // credentials_secret is Computed, and a Computed value drifting cannot by itself
 // produce a diff: Terraform compares configuration against state, so a
@@ -362,14 +367,16 @@ func credentialsSecretName(taskName string) string {
 // environment shared one object. Actions deployed under that scheme have to be
 // re-rendered against their own Secret, and this is what puts them in the plan.
 func (r *FacetsActionsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	// Nothing to migrate on create (no prior state) or destroy (no plan).
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() { // destroy
+		return
+	}
+	resp.Diagnostics.Append(planTokenMounts(ctx, &resp.Plan)...)
+	if resp.Diagnostics.HasError() || req.State.Raw.IsNull() { // no Secret to migrate on create
 		return
 	}
 
-	var state, plan FacetsActionsResourceModel
+	var state FacetsActionsResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -383,8 +390,7 @@ func (r *FacetsActionsResource) ModifyPlan(ctx context.Context, req resource.Mod
 		return
 	}
 
-	plan.CredentialsSecret = types.StringValue(expected)
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("credentials_secret"), expected)...)
 }
 
 func (r *FacetsActionsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -437,8 +443,9 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 
 	ns := namespaceOrDefault(state.Namespace)
 
-	if _, err := client.Resource(actionTaskGVR).Namespace(ns).
-		Get(ctx, state.TaskName.ValueString(), metav1.GetOptions{}); err != nil {
+	task, err := client.Resource(actionTaskGVR).Namespace(ns).
+		Get(ctx, state.TaskName.ValueString(), metav1.GetOptions{})
+	if err != nil {
 		// Only a genuine NotFound means it is gone. A transient failure -- 503,
 		// Forbidden, timeout -- must retain state, or the next apply tries to
 		// recreate an object that is still there.
@@ -450,6 +457,10 @@ func (r *FacetsActionsResource) Read(ctx context.Context, req resource.ReadReque
 			fmt.Sprintf("Could not read Task %s/%s: %s", ns, state.TaskName.ValueString(), err))
 		return
 	}
+
+	mounted, diags := types.MapValueFrom(ctx, types.StringType, tekton.MountedTokens(task))
+	resp.Diagnostics.Append(diags...)
+	state.TokenMounts = mounted
 
 	// Credentials live outside Terraform, so no attribute changes when they
 	// rotate and Terraform would otherwise never call Update. Reconciling here is
@@ -697,6 +708,13 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		tektonSteps = append(tektonSteps, built)
 	}
 
+	tokens, tokenMounts, d := resolveTokens(ctx, plan.ExtraAudiences)
+	diags.Append(d...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	plan.TokenMounts = tokenMounts
+
 	taskParams := []interface{}{}
 	if !plan.Params.IsNull() {
 		var params []tekton.ParamModel
@@ -722,5 +740,6 @@ func (r *FacetsActionsResource) buildTask(ctx context.Context, plan *FacetsActio
 		Namespace:   namespace,
 		Description: description,
 		Labels:      metadata.LabelsAsInterface(),
+		Tokens:      tokens,
 	}, tektonSteps, taskParams), diags
 }

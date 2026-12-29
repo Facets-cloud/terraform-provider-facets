@@ -2,8 +2,10 @@ package k8s
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
@@ -27,6 +29,20 @@ func GetKubernetesClient() (dynamic.Interface, error) {
 	}
 
 	return client, nil
+}
+
+// GetHTTPClient returns an authenticated HTTP client for the API server and the
+// server's base URL, for paths the dynamic client does not cover.
+func GetHTTPClient() (*http.Client, string, error) {
+	config, err := getKubernetesConfig()
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get kubernetes config: %w", err)
+	}
+	client, err := rest.HTTPClientFor(config)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create kubernetes client: %w", err)
+	}
+	return client, strings.TrimSuffix(config.Host, "/"), nil
 }
 
 // getKubernetesConfig returns the Kubernetes REST config with in-cluster priority

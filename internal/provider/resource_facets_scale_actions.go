@@ -32,6 +32,7 @@ var (
 	_ resource.Resource                = &FacetsScaleActionsResource{}
 	_ resource.ResourceWithConfigure   = &FacetsScaleActionsResource{}
 	_ resource.ResourceWithImportState = &FacetsScaleActionsResource{}
+	_ resource.ResourceWithModifyPlan  = &FacetsScaleActionsResource{}
 )
 
 const (
@@ -81,6 +82,8 @@ type FacetsScaleActionsResourceModel struct {
 	ScaleDownTaskName  types.String `tfsdk:"scale_down_task_name"`
 	ScaleUpTaskName    types.String `tfsdk:"scale_up_task_name"`
 	CredentialsSecret  types.String `tfsdk:"credentials_secret"`
+	ExtraAudiences     types.List   `tfsdk:"extra_audiences"`
+	TokenMounts        types.Map    `tfsdk:"token_mounts"`
 }
 
 // scaleTaskModel is one half of the pair.
@@ -218,6 +221,8 @@ func (r *FacetsScaleActionsResource) Schema(ctx context.Context, req resource.Sc
 					"every step. The name only -- never the credential values.",
 				Computed: true,
 			},
+			"extra_audiences": extraAudiencesAttribute(),
+			"token_mounts":    tokenMountsAttribute(),
 		},
 	}
 }
@@ -265,6 +270,14 @@ func replaceIdentityObject() planmodifier.Object {
 
 func (r *FacetsScaleActionsResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	// Nothing to configure; clients are built per operation, as in facets_actions.
+}
+
+// ModifyPlan plans token_mounts, so a pair written without them converges.
+func (r *FacetsScaleActionsResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() { // destroy
+		return
+	}
+	resp.Diagnostics.Append(planTokenMounts(ctx, &resp.Plan)...)
 }
 
 func (r *FacetsScaleActionsResource) client() (dynamic.Interface, *tekton.ResourceOperations, error) {
@@ -379,6 +392,7 @@ func (r *FacetsScaleActionsResource) Read(ctx context.Context, req resource.Read
 	ns := namespaceOrDefault(state.Namespace)
 	clusterID := os.Getenv("CLUSTER_ID")
 	var missing, drifted []string
+	var mounted map[string]string
 	for _, half := range []struct{ name, releaseType string }{
 		{state.ScaleDownTaskName.ValueString(), releaseTypeScaleDown},
 		{state.ScaleUpTaskName.ValueString(), releaseTypeScaleUp},
@@ -404,6 +418,16 @@ func (r *FacetsScaleActionsResource) Read(ctx context.Context, req resource.Read
 			drifted = append(drifted, fmt.Sprintf("%s/%s has cluster_id=%q, want %q",
 				ns, half.name, labels["cluster_id"], want))
 		}
+		// Only what both halves mount counts as mounted.
+		tokens := tekton.MountedTokens(task)
+		if mounted == nil {
+			mounted = tokens
+		}
+		for p, audience := range mounted {
+			if got, ok := tokens[p]; !ok || got != audience {
+				delete(mounted, p)
+			}
+		}
 	}
 	if len(missing) > 0 || len(drifted) > 0 {
 		// Either half missing or mislabelled means the pair is broken. Dropping
@@ -421,6 +445,10 @@ func (r *FacetsScaleActionsResource) Read(ctx context.Context, req resource.Read
 		resp.State.RemoveResource(ctx)
 		return
 	}
+
+	tokenMounts, diags := types.MapValueFrom(ctx, types.StringType, mounted)
+	resp.Diagnostics.Append(diags...)
+	state.TokenMounts = tokenMounts
 
 	// Rotation converges through Read, as for facets_actions.
 	resp.Diagnostics.Append(r.reconcileCredentials(ctx, ops, &state, true)...)
@@ -656,6 +684,13 @@ func (r *FacetsScaleActionsResource) buildTasks(
 		secretForSteps = plan.CredentialsSecret.ValueString()
 	}
 
+	tokens, tokenMounts, d := resolveTokens(ctx, plan.ExtraAudiences)
+	diags.Append(d...)
+	if diags.HasError() {
+		return nil, nil, nil, diags
+	}
+	plan.TokenMounts = tokenMounts
+
 	build := func(block types.Object, attr, taskName, releaseType string) *unstructured.Unstructured {
 		var m scaleTaskModel
 		diags.Append(block.As(ctx, &m, basetypes.ObjectAsOptions{})...)
@@ -696,6 +731,7 @@ func (r *FacetsScaleActionsResource) buildTasks(
 			Namespace:   namespace,
 			Description: description,
 			Labels:      metadata.LabelsAsInterface(),
+			Tokens:      tokens,
 		}, tektonSteps, []interface{}{})
 	}
 

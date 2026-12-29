@@ -140,6 +140,10 @@ provider "facets" {
 
 For detailed documentation, examples, and authentication methods, see [facets_tekton_action_aws](docs/resources/tekton_action_aws.md).
 
+### `facets_actions_identity` (data source)
+
+The OIDC identity actions run as, for building a cloud trust without a stored key. See [facets_actions_identity](docs/data-sources/actions_identity.md).
+
 ## Installation
 
 See [INSTALL.md](INSTALL.md) for detailed installation instructions.

@@ -120,6 +120,30 @@ resource "facets_actions" "stop_database" {
 
 The same resource with an AWS step differs only in the image and the script.
 
+## Identity tokens
+
+Every step can read two tokens for the Task's service account, valid for one hour and refreshed by Kubernetes. A script exchanges one for cloud credentials, so no key is stored.
+
+| Path | Audience | For |
+|---|---|---|
+| `/var/run/secrets/facets/actions/token` | `facets-actions` | New trusts. Same values as [`facets_actions_identity`](../data-sources/actions_identity.md), which modules should read instead of hard-coding them |
+| `/var/run/secrets/facets/gcp/token` | `facets-gcp-wif` | GCP pools and credential configs that are already linked |
+
+For a target that needs another audience, add it with a path of its own:
+
+```hcl
+extra_audiences = [{
+  audience   = "api://AzureADTokenExchange"
+  token_path = "/var/run/secrets/facets/azure/token"
+}]
+```
+
+Each `token_path` must be in its own directory under `/var/run/secrets/`. Directories the provider or the cluster already uses are rejected.
+
+A GCP credential config still has to be written to a file by the script, which then sets `GOOGLE_APPLICATION_CREDENTIALS` or `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` to it: the provider passes credentials as environment variables only.
+
+Actions deployed by an earlier provider version show an in-place update on the next plan and gain the tokens when it is applied.
+
 ## Why no StepAction
 
 The per-cloud resources prepend a StepAction that injects credentials. That approach cannot be made cloud-agnostic:
@@ -146,6 +170,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 - `namespace` — defaults to `tekton-pipelines`. Changing it forces replacement.
 - `labels` — extra labels, merged with the generated ones, which win on conflict. Keys and values are sanitized to what Kubernetes accepts; see [Label sanitization](#label-sanitization). `facets.cloud/release-type` is reserved for [`facets_scale_actions`](scale_actions.md) and rejected at plan time.
 - `params` — list of `{ name, type }`; type is `string`, `array` or `object`.
+- `extra_audiences` — list of `{ audience, token_path }`, additional identity tokens for targets such as Azure. See [Identity tokens](#identity-tokens).
 
 ### Optional step arguments
 
@@ -157,6 +182,7 @@ Together those mean a StepAction can only carry credentials whose names the prov
 - `id` — `<namespace>/<task_name>`.
 - `task_name` — generated Task name, a hash of resource name, environment and action name.
 - `credentials_secret` — name of the Secret the provider maintains for this environment. The name only; never the values.
+- `token_mounts` — identity tokens mounted on every step, as token path => audience. Holds no token.
 
 ## Label sanitization
 

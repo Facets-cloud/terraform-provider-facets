@@ -97,6 +97,7 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 - `cloud_action` — defaults to `false`. Sets the `cloud_action` label on both Tasks, as on `facets_actions`.
 - `labels` — extra labels for both Tasks, merged with the generated ones, which win on conflict. Sanitized as on `facets_actions`. `facets.cloud/release-type` is rejected.
 - `credentials` — sensitive map, written to the shared Secret and attached to every step with `envFrom`. Same sources, precedence and state caveat as [`facets_actions`](actions.md#supplying-credentials).
+- `extra_audiences` — list of `{ audience, token_path }`, additional identity tokens for targets such as Azure. See [Identity tokens](actions.md#identity-tokens).
 
 ## Attribute reference
 
@@ -106,6 +107,7 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 
 The prefix keeps them apart from `facets_actions` Task names, which are the bare hash: an action whose display name is `<name>-scale-down` on the same resource and environment would otherwise get the same Task.
 - `credentials_secret` — name of the Secret shared by both Tasks. The name only; never the values.
+- `token_mounts` — identity tokens mounted on every step of both Tasks, as token path => audience. Holds no token.
 
 ## Drift
 

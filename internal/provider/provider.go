@@ -107,7 +107,9 @@ func (p *FacetsProvider) Resources(ctx context.Context) []func() resource.Resour
 }
 
 func (p *FacetsProvider) DataSources(ctx context.Context) []func() datasource.DataSource {
-	return []func() datasource.DataSource{}
+	return []func() datasource.DataSource{
+		NewActionsIdentityDataSource,
+	}
 }
 
 func New(version string) func() provider.Provider {
