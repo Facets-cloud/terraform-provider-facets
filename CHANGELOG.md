@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Docs: keyless is the documented way for an action to call AWS, GCP or Azure.** Stored keys (`credentials` holding a cloud key, and `FACETS_ACTION_CRED_*`) are documented as legacy, for targets that cannot accept an OIDC token. They work exactly as before. `examples/actions/keyless` now covers Azure, and the README no longer shows `access_key` / `secret_key` on the provider block, which the schema does not accept.
+
 ### Added
+- **`facets_actions_identity`** data source — the OIDC identity actions run as (`issuer`, `subject`, `audience`, `token_path`, `jwks_uri`, `aws_role_arn`), for modules to build their cloud's trust without a stored key. Needs a control plane that sets `FACETS_ACTIONS_SA_NAME` and `FACETS_ACTIONS_NAMESPACE`.
+- **Identity tokens on every `facets_actions` and `facets_scale_actions` step**: audience `facets-actions`, and `facets-gcp-wif` for GCP pools already linked. `extra_audiences` adds more, e.g. for Azure. **Existing actions show an in-place update on the first plan after upgrading.**
 - Added `facets_access_role`, `facets_access_group`, and `facets_access_person` to manage access on a Facets control plane. The access resources use the optional `control_plane_url`, `control_plane_username`, and `control_plane_token` provider settings.
 - **`facets_scale_actions`** — a paired scale-down and scale-up for a Facets resource: two Tekton Tasks the control plane runs itself, unattended, during `SCALE_DOWN` and `SCALE_UP` releases of a CRD-driven environment. It selects them by `cluster_id` and the new reserved label `facets.cloud/release-type` (`scale-down` / `scale-up`), which only this resource sets.
 

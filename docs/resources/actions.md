@@ -6,81 +6,37 @@ Manages a Tekton Task for a Facets action, for any cloud or none.
 
 The resource creates a single Tekton **Task** in the `tekton-pipelines` namespace (or one you choose). There is no StepAction — see [Why no StepAction](#why-no-stepaction).
 
-Cloud credentials are never configured on the provider and never appear in the rendered Task. The provider collects them, writes them to a Kubernetes Secret, and attaches that Secret to every step with `envFrom`. Each key arrives in the pod as an environment variable under its own name, so the module's script performs whatever login its cloud requires.
+An action that calls AWS, GCP or Azure needs no stored key. Kubernetes gives every step a short-lived identity token, the module makes its cloud trust that identity, and the script exchanges the token for temporary cloud credentials.
 
 ```
-credential source  ──►  provider  ──►  Secret  ──►  envFrom  ──►  step env
+facets_actions_identity  ──►  module creates the trust in its cloud
+token file in the step   ──►  cloud's token service  ──►  temporary credentials
 ```
 
-The Task carries only a `secretRef`, so no credential is readable by anyone with `kubectl` on the namespace. Whether the value also stays out of **Terraform state** depends on which of the three sources below supplies it.
+An action that only calls the Kubernetes API of the control plane's own cluster needs none of this: it uses the Task's service account.
 
-## Why the source matters
+## Calling a cloud without a key
 
-Terraform persists module outputs and resource attributes to state in plain text. `sensitive = true` only redacts CLI output — [it does not keep a value out of the state file](https://developer.hashicorp.com/terraform/language/state/sensitive-data). So any credential routed through HCL, including one arriving via a module output, ends up in state.
+Before a module can do this:
 
-A credential supplied through the provider's own environment (source 2) is never observed by Terraform, so there is nothing for it to persist. One set on the `credentials` attribute (source 1) does.
+- The control plane must publish the actions identity, and the cloud must be able to verify it. See the [requirements](../data-sources/actions_identity.md#requirements).
+- For AWS and GCP, the linked cloud account must already trust the control plane's token issuer. This is set up once per account, not by the module.
 
-## Supplying credentials
+The module then does three things:
 
-Two sources, in precedence order.
+1. Reads [`facets_actions_identity`](../data-sources/actions_identity.md).
+2. Creates the trust in its own cloud, limited to what this action needs.
+3. Points the step at the token file.
 
-| # | Source | Credential in state | Status |
-|---|---|---|---|
-| 1 | `credentials` — a map on the resource, set by the module | **Yes** | Verified |
-| 2 | `FACETS_ACTION_CRED_*` in the provider's environment | No | **Prerequisite, see below** |
+A complete module for all three clouds is in [`examples/actions/keyless`](../../examples/actions/keyless).
 
-Either way the provider writes the values to a Kubernetes Secret owned by this action alone, named `facets-action-creds-<task_name>`, and attaches it to every step with `envFrom`. Only the name reaches Terraform state.
+### AWS
 
-The Secret is per action rather than per environment, so two modules in one environment can hold different credentials without overwriting each other, and the Secret is deleted with the action that owns it.
-
-Credentials are meant to be supplied by the **module**, not by whoever configures the resource. A module derives them from its own `cloud_account` input, so nothing credential-shaped appears in the blueprint spec or the UI form.
-
-### 1. Values from the module
+Create a role whose trust policy accepts the identity ([policy](../data-sources/actions_identity.md#aws)), then set two variables. The AWS CLI and SDKs do the exchange themselves.
 
 ```hcl
-credentials = {
-  AZURE_CLIENT_ID     = var.inputs.cloud_account.attributes.client_id
-  AZURE_CLIENT_SECRET = var.inputs.cloud_account.attributes.client_secret
-}
-```
+data "facets_actions_identity" "this" {}
 
-The module owns the mapping, so an AWS module emits `AWS_*` from its own cloud account and a GCP one emits `GOOGLE_*`. The user configures nothing. The values do **not** appear in the rendered Task, which carries only a `secretRef`, but they **are** written to Terraform state: a resource attribute always is, before Terraform 1.11's write-only arguments, and `sensitive = true` only redacts CLI output. On Terraform 1.11+ this attribute should become write-only, which removes that exposure without changing any module.
-
-### 2. The provider's environment
-
-> [!IMPORTANT]
-> **Prerequisite: the Terraform runner must already export these variables, and this path has not been exercised end to end.**
->
-> On a Facets control plane the runner's environment is a fixed set. Arbitrary variables reach it only through cluster-scoped Terraform run configuration (`additionalEnvVars`), which is control-plane administration and is not exposed by the `raptor` CLI. Without that, no `FACETS_ACTION_CRED_*` variable is present and the provider falls back to the `credentials` attribute.
->
-> The code path is unit-tested; it has not been run against a live control plane. Treat it as the intended end state rather than a supported option today.
-
-Export any variable prefixed `FACETS_ACTION_CRED_` to the process running Terraform. The prefix is stripped:
-
-```bash
-FACETS_ACTION_CRED_AWS_ACCESS_KEY_ID=AKIA...       →  AWS_ACCESS_KEY_ID
-FACETS_ACTION_CRED_AWS_SECRET_ACCESS_KEY=...       →  AWS_SECRET_ACCESS_KEY
-FACETS_ACTION_CRED_AZURE_CLIENT_SECRET=...         →  AZURE_CLIENT_SECRET
-FACETS_ACTION_CRED_GOOGLE_APPLICATION_CREDENTIALS=/creds.json
-```
-
-The provider does not interpret them. AWS static keys, an assumed-role session, an Azure service principal, Azure managed identity settings and a GCP service account all travel the same path.
-
-Names must be valid C identifiers — letters, digits and underscore, not starting with a digit. Kubernetes injects Secret keys verbatim as variable names and silently skips anything else, reporting it only as a pod event, so the provider rejects such names at apply time instead.
-
-Credentials are scoped to an environment, so every action in one environment shares a single Secret. One credential, one rotation.
-
-## Rotation
-
-Under source 2 the credential appears in no attribute, so nothing changes when it rotates and Terraform would never call `Update`. The resource therefore reconciles the Secret during `Read` as well.
-
-The reconcile compares before writing, so a plan against unchanged credentials performs no write and needs no update permission. When the values differ, the next plan or apply converges them.
-
-The comparison is exact: a key stored in the Secret that the module no longer supplies counts as a mismatch and is removed. Otherwise a credential that had been revoked upstream would keep being injected through `envFrom` indefinitely.
-
-## Example
-
-```hcl
 resource "facets_actions" "stop_database" {
   name         = "Stop Database"
   description  = "Stops the database to save compute cost outside business hours"
@@ -92,33 +48,94 @@ resource "facets_actions" "stop_database" {
 
   steps = [{
     name  = "stop"
-    image = "mcr.microsoft.com/azure-cli:2.89.1"
+    image = "amazon/aws-cli:2.31.9"
 
     env = {
-      RESOURCE_GROUP = var.inputs.resource_group.attributes.name
-      SERVER_NAME    = local.server_name
+      AWS_REGION                  = local.region
+      AWS_ROLE_ARN                = aws_iam_role.stop_database.arn
+      AWS_WEB_IDENTITY_TOKEN_FILE = data.facets_actions_identity.this.token_path
+      DB_INSTANCE_ID              = local.db_instance_id
     }
 
     script = <<-EOT
       #!/bin/bash
       set -e
-
-      # AZURE_* variables arrive from the credentials Secret via envFrom.
-      az login --service-principal \
-        --username "$AZURE_CLIENT_ID" \
-        --password "$AZURE_CLIENT_SECRET" \
-        --tenant   "$AZURE_TENANT_ID" \
-        --output none
-
-      az postgres flexible-server stop \
-        --resource-group "$RESOURCE_GROUP" \
-        --name "$SERVER_NAME"
+      aws rds stop-db-instance --db-instance-identifier "$DB_INSTANCE_ID"
     EOT
   }]
 }
 ```
 
-The same resource with an AWS step differs only in the image and the script.
+### GCP
+
+Grant the identity's principal a role ([principal](../data-sources/actions_identity.md#gcp)). The step needs a credential config: a JSON file that says where the token is and where to exchange it. It holds no secret, so it can go in `env`. The script writes it to a file, because the provider passes values as environment variables only.
+
+```hcl
+env = {
+  GCP_CREDENTIAL_CONFIG = jsonencode({
+    type               = "external_account"
+    audience           = local.gcp_audience # the pool provider, from the account's own config
+    subject_token_type = "urn:ietf:params:oauth:token-type:jwt"
+    token_url          = "https://sts.googleapis.com/v1/token"
+    credential_source  = { file = data.facets_actions_identity.this.token_path }
+  })
+}
+
+script = <<-EOT
+  #!/bin/bash
+  set -e
+  printf '%s' "$GCP_CREDENTIAL_CONFIG" > /tmp/gcp.json
+  export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/tmp/gcp.json # gcloud
+  export GOOGLE_APPLICATION_CREDENTIALS=/tmp/gcp.json         # client libraries
+  gcloud storage ls "gs://$BUCKET"
+EOT
+```
+
+If the account's pool accepts only the audience `facets-gcp-wif`, use `/var/run/secrets/facets/gcp/token` as the file instead.
+
+### Azure
+
+Azure accepts only its own audience, so request that token with `extra_audiences`. Create a user-assigned identity with a federated credential for the actions identity ([credential](../data-sources/actions_identity.md#azure)), and grant it a role.
+
+```hcl
+extra_audiences = [{
+  audience   = "api://AzureADTokenExchange"
+  token_path = "/var/run/secrets/facets/azure/token"
+}]
+```
+
+In the step:
+
+```hcl
+env = {
+  AZURE_CLIENT_ID            = azurerm_user_assigned_identity.action.client_id
+  AZURE_TENANT_ID            = azurerm_user_assigned_identity.action.tenant_id
+  AZURE_FEDERATED_TOKEN_FILE = "/var/run/secrets/facets/azure/token"
+}
+
+script = <<-EOT
+  #!/bin/bash
+  set -e
+  az login --service-principal     --username "$AZURE_CLIENT_ID"     --tenant "$AZURE_TENANT_ID"     --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")"     --output none
+  az postgres flexible-server stop --resource-group "$RESOURCE_GROUP" --name "$SERVER_NAME"
+EOT
+```
+
+The Azure SDKs read the same three variables themselves; only the `az` CLI needs the login command.
+
+## Identity tokens
+
+Every step can read these tokens for the Task's service account. Each is valid for one hour and refreshed by Kubernetes.
+
+| Path | Audience | For |
+|---|---|---|
+| `/var/run/secrets/facets/actions/token` | `facets-actions` | AWS and GCP. Read the path and audience from [`facets_actions_identity`](../data-sources/actions_identity.md) instead of hard-coding them |
+| `/var/run/secrets/facets/gcp/token` | `facets-gcp-wif` | GCP pools and credential configs that are already linked |
+| Set by `extra_audiences` | Set by `extra_audiences` | Targets that need another audience, such as Azure |
+
+Each `token_path` in `extra_audiences` must be in its own directory under `/var/run/secrets/`. Directories the provider or the cluster already uses are rejected.
+
+Actions deployed by an earlier provider version show an in-place update on the next plan and gain the tokens when it is applied.
 
 ## Why no StepAction
 
@@ -146,6 +163,8 @@ Together those mean a StepAction can only carry credentials whose names the prov
 - `namespace` — defaults to `tekton-pipelines`. Changing it forces replacement.
 - `labels` — extra labels, merged with the generated ones, which win on conflict. Keys and values are sanitized to what Kubernetes accepts; see [Label sanitization](#label-sanitization). `facets.cloud/release-type` is reserved for [`facets_scale_actions`](scale_actions.md) and rejected at plan time.
 - `params` — list of `{ name, type }`; type is `string`, `array` or `object`.
+- `credentials` — sensitive map of `name => value`, written to a Kubernetes Secret and attached to every step with `envFrom`. **Not recommended for cloud keys.** See [Legacy: stored keys](#legacy-stored-keys-not-recommended).
+- `extra_audiences` — list of `{ audience, token_path }`, additional identity tokens for targets such as Azure. See [Identity tokens](#identity-tokens).
 
 ### Optional step arguments
 
@@ -156,7 +175,8 @@ Together those mean a StepAction can only carry credentials whose names the prov
 
 - `id` — `<namespace>/<task_name>`.
 - `task_name` — generated Task name, a hash of resource name, environment and action name.
-- `credentials_secret` — name of the Secret the provider maintains for this environment. The name only; never the values.
+- `credentials_secret` — name of this action's credentials Secret, set even when no credentials are supplied and no Secret exists. The name only; never the values.
+- `token_mounts` — identity tokens mounted on every step, as token path => audience. Holds no token.
 
 ## Label sanitization
 
@@ -179,7 +199,49 @@ terraform import facets_actions.example tekton-pipelines/<task-name>
 
 Import is partial. `name` is deliberately not reconstructed from the `display_name` label: that label is sanitized for Kubernetes and cannot round-trip a name containing a space or any other rejected character, and importing a silently wrong value is worse than leaving it to be supplied.
 
-## Notes
+## Legacy: stored keys (not recommended)
 
-- **The credentials Secret outlives individual actions.** It is shared across an environment, so deleting one action does not remove it. It is reclaimed with the environment.
-- **One credential set per environment.** If actions in a single environment need credentials for two different accounts, they cannot both come from one runner environment today.
+> [!WARNING]
+> A stored key does not expire, sits in a Kubernetes Secret, and in most setups is also written to Terraform state. Do not use one for AWS, GCP or Azure when the control plane supports the [keyless path](#calling-a-cloud-without-a-key).
+
+Still needed when the target has no way to accept an outside OIDC token (for example OVHcloud, UpCloud, DigitalOcean, Linode, Hetzner, Scaleway or Civo), or when the control plane does not publish the actions identity yet or its token issuer cannot be trusted. Use a key limited to what the action does.
+
+Existing modules that pass keys keep working unchanged.
+
+### Supplying a key
+
+Two sources, in precedence order. If `credentials` is set, the environment is ignored.
+
+| # | Source | In Terraform state |
+|---|---|---|
+| 1 | `credentials`, a map on the resource, set by the module | **Yes** |
+| 2 | `FACETS_ACTION_CRED_*` in the provider's environment | No |
+
+Either way the provider writes the values to a Kubernetes Secret, `facets-action-creds-<task_name>`, and attaches it to every step with `envFrom`, so each key arrives as an environment variable under its own name. The Task carries only a `secretRef`. The Secret belongs to this action alone and is deleted with it.
+
+**From the module.** The module maps a secret from its own input, so nothing credential-shaped appears in the blueprint spec or the UI form:
+
+```hcl
+credentials = {
+  UPCLOUD_TOKEN = var.inputs.cloud_account.attributes.token
+}
+```
+
+Terraform writes resource attributes to state in plain text, and `sensitive = true` [only redacts CLI output](https://developer.hashicorp.com/terraform/language/state/sensitive-data).
+
+**From the provider's environment.** Export any variable prefixed `FACETS_ACTION_CRED_` to the process running Terraform. The prefix is stripped:
+
+```bash
+FACETS_ACTION_CRED_UPCLOUD_TOKEN=...   →  UPCLOUD_TOKEN
+```
+
+Terraform never sees the value, so it stays out of state. Every action in the run receives every such variable, unless it sets `credentials`.
+
+> [!IMPORTANT]
+> A Facets control plane does not set these variables. They reach a release only through the cluster's Terraform run configuration (`additionalEnvVars`), which a control plane administrator sets. This source is unit-tested but has not been run against a live control plane.
+
+Names must be valid C identifiers: letters, digits and underscore, not starting with a digit. Kubernetes silently skips any other name, so the provider rejects it at apply time.
+
+### Rotating a key
+
+The provider also compares the Secret with the supplied values during refresh and rewrites it when they differ. This is what picks up a rotated key from the environment, where no attribute changes. A key that is no longer supplied is removed from the Secret, as long as at least one other key remains. When no keys are left, the old Secret stays in the cluster until the action is deleted, so revoke the key at the cloud as well.

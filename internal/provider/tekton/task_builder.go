@@ -13,6 +13,9 @@ type TaskSpec struct {
 	Namespace   string
 	Description string
 	Labels      map[string]interface{}
+	// Tokens are mounted on every step. Empty adds no volumes, which keeps the
+	// per-cloud resources' Tasks as they are.
+	Tokens []TokenMount
 }
 
 // BuildStepWithResources builds a Tekton step with environment variables and compute resources
@@ -92,6 +95,17 @@ func BuildTask(spec TaskSpec, steps []interface{}, params []interface{}) *unstru
 		description = spec.Description
 	}
 
+	taskSpec := map[string]interface{}{
+		"description": description,
+		"steps":       steps,
+		"params":      params,
+	}
+	if len(spec.Tokens) > 0 {
+		volumes, mounts := tokenVolumes(spec.Tokens)
+		taskSpec["volumes"] = volumes
+		taskSpec["stepTemplate"] = map[string]interface{}{"volumeMounts": mounts}
+	}
+
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "tekton.dev/v1beta1",
@@ -101,11 +115,7 @@ func BuildTask(spec TaskSpec, steps []interface{}, params []interface{}) *unstru
 				"namespace": spec.Namespace,
 				"labels":    spec.Labels,
 			},
-			"spec": map[string]interface{}{
-				"description": description,
-				"steps":       steps,
-				"params":      params,
-			},
+			"spec": taskSpec,
 		},
 	}
 }

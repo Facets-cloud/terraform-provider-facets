@@ -5,7 +5,7 @@ This example demonstrates how to use the `facets_tekton_action_aws` resource wit
 ## Overview
 
 When using `assume_role`, the provider:
-1. Uses the pod's ambient credentials (IRSA, instance profile, environment variables) to authenticate to AWS
+1. Uses the pod's ambient credentials (IRSA or instance profile) to authenticate to AWS
 2. Calls AWS STS AssumeRole at Task runtime to obtain temporary credentials
 3. Uses temporary credentials for all AWS operations in the workflow
 
@@ -74,13 +74,6 @@ Attach an instance profile to your EC2 nodes with `sts:AssumeRole` permission:
 }
 ```
 
-#### Option C: Environment Variables (for testing)
-Set AWS credentials in the pod's environment:
-```bash
-AWS_ACCESS_KEY_ID=AKIA...
-AWS_SECRET_ACCESS_KEY=...
-```
-
 ### 3. StepAction Image Requirements
 
 The StepAction image must have:
@@ -138,34 +131,13 @@ kubectl get stepaction <stepaction-name> -n tekton-pipelines -o yaml
 - `region`: AWS region (e.g., "us-east-1")
 - `assume_role.role_arn`: ARN of the role to assume
 
-Note: No `access_key` or `secret_key` needed - the pod's ambient credentials are used
+The provider takes no access keys: the pod's own AWS identity assumes the role.
 
 ### Optional Fields
 
 - `assume_role.session_name`: Session name for auditing (default: "terraform-provider-session")
 - `assume_role.external_id`: External ID for role trust policy validation
 - `assume_role.duration`: Credential duration in seconds (default: 3600, min: 900, max: 43200)
-
-## Priority: Inline Credentials vs Assume Role
-
-If both inline credentials and assume_role are provided, **inline credentials take priority**:
-
-```hcl
-provider "facets" {
-  aws {
-    region     = "us-east-1"
-    access_key = "inline-key"
-    secret_key = "inline-secret"
-
-    # This block will be IGNORED
-    assume_role {
-      role_arn = "arn:aws:iam::123456789012:role/my-role"
-    }
-  }
-}
-```
-
-To use assume_role, provide **only** the assume_role block (no access_key or secret_key).
 
 ## How It Works
 
@@ -180,7 +152,7 @@ To use assume_role, provide **only** the assume_role block (no access_key or sec
 ### At Tekton Task Runtime
 
 1. **setup-credentials** step runs (StepAction):
-   - Uses pod's ambient credentials (IRSA, instance profile, environment variables)
+   - Uses pod's ambient credentials (IRSA or instance profile)
    - Calls `aws sts assume-role` using ambient credentials
    - Extracts temporary credentials (access key, secret key, session token)
    - Writes temporary credentials to `~/.aws/credentials`
@@ -242,18 +214,6 @@ Check:
 ### Error: "Credentials expired"
 
 The temporary credentials have expired. Increase the `duration` value (max 43200 seconds = 12 hours).
-
-## Comparison: Inline vs Assume Role
-
-| Aspect | Inline Credentials | Assume Role |
-|--------|-------------------|-------------|
-| **Credential Type** | Static, long-lived | Temporary, time-limited |
-| **Security** | Credentials never expire | Credentials expire after duration |
-| **Use Case** | Simple, same-account access | Cross-account, enhanced security |
-| **Permissions** | Directly from IAM user/role | From assumed role |
-| **Auditing** | Standard CloudTrail logging | Role assumption events in CloudTrail |
-| **Setup Complexity** | Simple | Requires IAM role setup |
-| **Runtime Overhead** | None | ~100-500ms for STS call |
 
 ## Further Reading
 

@@ -73,24 +73,12 @@ For detailed documentation and examples, see [facets_tekton_action_kubernetes](d
 
 ### `facets_tekton_action_aws`
 
-Creates a Tekton Task and StepAction for AWS-based workflows with automatic credential management. Supports both inline credentials and IAM role assumption for enhanced security.
+Creates a Tekton Task and StepAction for AWS-based workflows that assume an IAM role from the pod's own AWS identity (IRSA). It takes no access keys.
 
 #### Provider Configuration
 
-Configure AWS credentials in the provider block:
+Configure the role to assume in the provider block:
 
-**Inline Credentials:**
-```hcl
-provider "facets" {
-  aws = {
-    region     = "us-east-1"
-    access_key = var.aws_access_key
-    secret_key = var.aws_secret_key
-  }
-}
-```
-
-**IAM Role Assumption:**
 ```hcl
 provider "facets" {
   aws = {
@@ -99,7 +87,6 @@ provider "facets" {
       role_arn     = "arn:aws:iam::123456789012:role/TargetRole"
       session_name = "facets-session"
       external_id  = "unique-id"  # Optional
-      duration     = 3600          # Optional (900-43200 seconds)
     }
   }
 }
@@ -139,6 +126,14 @@ provider "facets" {
 - `step_action_name` (String): Generated StepAction name for AWS credential setup
 
 For detailed documentation, examples, and authentication methods, see [facets_tekton_action_aws](docs/resources/tekton_action_aws.md).
+
+### `facets_actions`
+
+Creates a Tekton Task for a Facets action on any cloud. Steps call AWS, GCP and Azure [without a stored key](docs/resources/actions.md#calling-a-cloud-without-a-key). See [facets_actions](docs/resources/actions.md) and the [keyless example](examples/actions/keyless).
+
+### `facets_actions_identity` (data source)
+
+The OIDC identity actions run as, for building a cloud trust without a stored key. See [facets_actions_identity](docs/data-sources/actions_identity.md).
 
 ## Installation
 
