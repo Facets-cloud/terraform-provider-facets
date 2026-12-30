@@ -5,6 +5,10 @@
 #   export FACETS_ACTION_CRED_AWS_ACCESS_KEY_ID=...
 #   export FACETS_ACTION_CRED_AZURE_CLIENT_SECRET=...
 #   export FACETS_ACTION_CRED_GOOGLE_APPLICATION_CREDENTIALS=/creds.json
+#
+# These actions set no `title` (the style written before 1.5.0), so they return
+# no output, and provider 1.5.0 renders their Tasks exactly as 1.4 did:
+# upgrading plans no change for them. To return output, see ../with-result.
 
 terraform {
   required_providers {
@@ -22,7 +26,7 @@ locals {
 }
 
 resource "facets_actions" "stop_rds" {
-  name         = "Stop Database"
+  name         = "Stop RDS Instance"
   description  = "Stops the RDS instance outside business hours"
   cloud_action = true
 
@@ -49,7 +53,7 @@ resource "facets_actions" "stop_rds" {
 }
 
 resource "facets_actions" "stop_flexible_server" {
-  name         = "Stop Database"
+  name         = "Stop Flexible Server"
   description  = "Stops the PostgreSQL Flexible Server outside business hours"
   cloud_action = true
 

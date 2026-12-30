@@ -1,0 +1,67 @@
+{
+  "apiVersion": "tekton.dev/v1beta1",
+  "kind": "Task",
+  "metadata": {
+    "labels": {
+      "cloud_action": "false",
+      "cluster_id": "c-1",
+      "display_name": "Get-DB-s-Status",
+      "environment_unique_name": "dev",
+      "resource_kind": "postgres",
+      "resource_name": "db",
+      "team": "data"
+    },
+    "name": "dd6530d389340f79efc1f1298621fcba",
+    "namespace": "tekton-pipelines"
+  },
+  "spec": {
+    "description": "Get DB's Status",
+    "params": [
+      {
+        "name": "replicas",
+        "type": "string"
+      }
+    ],
+    "steps": [
+      {
+        "computeResources": {
+          "requests": {
+            "cpu": "100m"
+          }
+        },
+        "env": [
+          {
+            "name": "A",
+            "value": "1"
+          },
+          {
+            "name": "B",
+            "value": "2"
+          }
+        ],
+        "envFrom": [
+          {
+            "secretRef": {
+              "name": "facets-action-creds-dd6530d389340f79efc1f1298621fcba"
+            }
+          }
+        ],
+        "image": "busybox:1",
+        "name": "run",
+        "script": "#!/bin/sh\ntrue\n"
+      },
+      {
+        "envFrom": [
+          {
+            "secretRef": {
+              "name": "facets-action-creds-dd6530d389340f79efc1f1298621fcba"
+            }
+          }
+        ],
+        "image": "busybox:1",
+        "name": "report",
+        "script": "#!/bin/sh\ntrue\n"
+      }
+    ]
+  }
+}

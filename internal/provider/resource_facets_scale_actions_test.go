@@ -237,10 +237,13 @@ func TestScaleNames_NoCollisionWithFacetsActions(t *testing.T) {
 		if diags := aPlan.Get(context.Background(), &am); diags.HasError() {
 			t.Fatal(diags)
 		}
-		if _, diags := actions.buildTask(context.Background(), &am); diags.HasError() {
-			t.Fatal(diags)
+		// facets_actions picks its Task name when the action is created: the
+		// first candidate is this hash of its identity (claimTask).
+		id, known, diags := identityOf(context.Background(), &am)
+		if diags.HasError() || !known {
+			t.Fatalf("identity: known=%v %v", known, diags)
 		}
-		action := am.TaskName.ValueString()
+		action := tekton.GenerateActionTaskName(id.Kind, id.ResourceName, id.EnvName, id.Name)
 		if action == m.ScaleDownTaskName.ValueString() || action == m.ScaleUpTaskName.ValueString() {
 			t.Errorf("facets_actions %q shares Task %s with the scale pair", "deployment"+suffix, action)
 		}

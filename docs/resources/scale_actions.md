@@ -104,7 +104,7 @@ A full example is in [`examples/scale-actions`](../../examples/scale-actions).
 - `scale_down_task_name` — `scale-down-` followed by a hash of `facets_resource_name`, the environment and `<name>-scale-down`.
 - `scale_up_task_name` — `scale-up-` followed by a hash of `facets_resource_name`, the environment and `<name>-scale-up`.
 
-The prefix keeps them apart from `facets_actions` Task names, which are the bare hash: an action whose display name is `<name>-scale-down` on the same resource and environment would otherwise get the same Task.
+The prefix keeps them apart from `facets_actions` Task names, which carry no prefix (pre-1.5 names were the bare hash of the same input): an action whose display name is `<name>-scale-down` on the same resource and environment would otherwise get the same Task.
 - `credentials_secret` — name of the Secret shared by both Tasks. The name only; never the values.
 
 ## Drift
